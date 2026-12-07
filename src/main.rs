@@ -4,28 +4,59 @@ use std::path::Path;
 use std::process;
 use std::time::Instant;
 
-use squint::alphabet::{parse_sequences_str, SeqMode};
+use squint::alphabet::{parse_sequences_str, GeneticCode, SeqMode};
 use squint::ancestors::{
     reconstruct_ancestors, write_ancestors_fasta_str, write_ancestors_profiles_tsv_str,
     AncestorsOptions,
 };
-use squint::evaluate_against_reference_msa;
-use squint::multiseq::analyze_unaligned_cohort;
+use squint::{evaluate_against_reference_msa, parse_region_spec_str};
+use squint::multiseq::analyze_unaligned_cohort_with_gcode;
 use squint::storage::{
-    inspect_archive_summary, is_hdb_file, read_archive_auto, subset_archive, subset_hdb_file,
-    write_flat_fasta_file, write_hdb_file, write_hnex_file, HierarchicalArchive, SubsetSpec,
+    inspect_archive_summary, is_hdb_file, read_archive_auto,
+    subset_archive, subset_hdb_file, write_flat_fasta_file, write_hdb_file,
+    write_hnex_file, HierarchicalArchive, SubsetSpec,
 };
 
 fn print_usage() {
     eprintln!(
         "SQUINT v0.1.0 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
-           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]\n  \
-           squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]\n  \
+           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb|-] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [-T threads] [--eval-ref]\n  \
+           squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [--component id] [--scale all|global-core] [-T threads]\n  \
            squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
            squint subset  <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
            squint inspect <in.hdb|in.hnex>\n"
     );
+}
+
+fn require_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
+    *i += 1;
+    match args.get(*i) {
+        Some(v) => v.as_str(),
+        None => {
+            eprintln!("Missing value for {flag}");
+            print_usage();
+            process::exit(1);
+        }
+    }
+}
+
+fn init_rayon_pool(threads: Option<usize>) {
+    let mut b = rayon::ThreadPoolBuilder::new().stack_size(8 * 1024 * 1024);
+    if let Some(t) = threads {
+        b = b.num_threads(t.max(1));
+    }
+    let _ = b.build_global();
+}
+
+fn parse_threads_arg(val: &str, flag: &str) -> usize {
+    match val.parse::<usize>() {
+        Ok(t) if t >= 1 => t,
+        _ => {
+            eprintln!("Invalid {flag} '{val}': expected a positive integer.");
+            process::exit(1);
+        }
+    }
 }
 
 fn write_archive_by_ext(out_path: &Path, arch: &HierarchicalArchive) -> Result<(), String> {
@@ -41,55 +72,15 @@ fn write_archive_by_ext(out_path: &Path, arch: &HierarchicalArchive) -> Result<(
     }
 }
 
-fn parse_region_spec(s: &str) -> Result<(String, usize, usize), String> {
-    let (seq_name, range_s) = s
-        .rsplit_once(':')
-        .ok_or_else(|| format!("Expected '--region <seq>:<start>-<end>', got '{s}'"))?;
-    let (a_s, b_s) = range_s
-        .split_once('-')
-        .ok_or_else(|| format!("Expected '<start>-<end>' in '--region {s}'"))?;
-    let a: usize = a_s
-        .parse()
-        .map_err(|e| format!("Invalid start coordinate in '{s}': {e}"))?;
-    let b: usize = b_s
-        .parse()
-        .map_err(|e| format!("Invalid end coordinate in '{s}': {e}"))?;
-    if a == 0 || b < a {
-        return Err(format!("Region must be 1-based inclusive with start <= end, got '{s}'"));
-    }
-    Ok((seq_name.to_string(), a, b))
-}
-
-fn require_flag_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> &'a str {
-    *i += 1;
-    match args.get(*i) {
-        Some(v) if !v.is_empty() => v.as_str(),
-        _ => {
-            eprintln!("Missing value for {flag}");
-            process::exit(1);
-        }
-    }
-}
-
-fn parse_threads_arg(val: &str, flag: &str) -> usize {
-    match val.parse::<usize>() {
-        Ok(t) if t >= 1 => t,
-        _ => {
-            eprintln!("Invalid {flag} '{val}': expected integer >= 1");
-            process::exit(1);
-        }
-    }
-}
-
 fn cmd_convert(args: &[String]) {
     let mut in_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
-        let flag = args[i].as_str();
-        match flag {
+        match args[i].as_str() {
             "-o" | "--output" => {
-                out_path = Some(require_flag_val(args, &mut i, flag).to_string());
+                let flag = args[i].clone();
+                out_path = Some(require_arg(args, &mut i, &flag).to_string());
             }
             "-h" | "--help" => {
                 print_usage();
@@ -136,23 +127,23 @@ fn cmd_subset(args: &[String]) {
     let mut spec = SubsetSpec::default();
     let mut i = 0usize;
     while i < args.len() {
-        let flag = args[i].as_str();
-        match flag {
+        match args[i].as_str() {
             "-o" | "--output" => {
-                out_path = Some(require_flag_val(args, &mut i, flag).to_string());
+                let flag = args[i].clone();
+                out_path = Some(require_arg(args, &mut i, &flag).to_string());
             }
             "--component" => {
-                let v = require_flag_val(args, &mut i, flag);
+                let v = require_arg(args, &mut i, "--component");
                 spec.component_id = Some(v.parse::<usize>().unwrap_or_else(|e| {
                     eprintln!("Invalid --component '{v}': {e}");
                     process::exit(1);
                 }));
             }
             "--clade" => {
-                spec.clade = Some(require_flag_val(args, &mut i, flag).to_string());
+                spec.clade = Some(require_arg(args, &mut i, "--clade").to_string());
             }
             "--taxa" => {
-                let v = require_flag_val(args, &mut i, flag);
+                let v = require_arg(args, &mut i, "--taxa");
                 spec.taxa = Some(
                     v.split(',')
                         .map(str::trim)
@@ -162,14 +153,14 @@ fn cmd_subset(args: &[String]) {
                 );
             }
             "--region" => {
-                let v = require_flag_val(args, &mut i, flag);
-                spec.region = Some(parse_region_spec(v).unwrap_or_else(|e| {
+                let v = require_arg(args, &mut i, "--region");
+                spec.region = Some(parse_region_spec_str(v).unwrap_or_else(|e| {
                     eprintln!("{e}");
                     process::exit(1);
                 }));
             }
             "--scale" => {
-                let v = require_flag_val(args, &mut i, flag);
+                let v = require_arg(args, &mut i, "--scale");
                 match v {
                     "all" => spec.global_core_only = false,
                     "global-core" => spec.global_core_only = true,
@@ -240,29 +231,31 @@ fn cmd_ancestors(args: &[String]) {
 
     let mut i = 0usize;
     while i < args.len() {
-        let flag = args[i].as_str();
-        match flag {
+        match args[i].as_str() {
             "-o" | "--output" => {
-                out_fa = Some(require_flag_val(args, &mut i, flag).to_string());
+                let flag = args[i].clone();
+                out_fa = Some(require_arg(args, &mut i, &flag).to_string());
             }
             "--profiles" | "--tsv" => {
-                out_tsv = Some(require_flag_val(args, &mut i, flag).to_string());
+                let flag = args[i].clone();
+                out_tsv = Some(require_arg(args, &mut i, &flag).to_string());
             }
             "-j" | "--json" => {
-                out_json = Some(require_flag_val(args, &mut i, flag).to_string());
+                let flag = args[i].clone();
+                out_json = Some(require_arg(args, &mut i, &flag).to_string());
             }
             "--tree" => {
-                tree_path = Some(require_flag_val(args, &mut i, flag).to_string());
+                tree_path = Some(require_arg(args, &mut i, "--tree").to_string());
             }
             "--component" => {
-                let v = require_flag_val(args, &mut i, flag);
+                let v = require_arg(args, &mut i, "--component");
                 comp_id = Some(v.parse::<usize>().unwrap_or_else(|e| {
                     eprintln!("Invalid --component '{v}': {e}");
                     process::exit(1);
                 }));
             }
             "--scale" => {
-                let v = require_flag_val(args, &mut i, flag);
+                let v = require_arg(args, &mut i, "--scale");
                 match v {
                     "all" => global_core_only = false,
                     "global-core" => global_core_only = true,
@@ -276,8 +269,9 @@ fn cmd_ancestors(args: &[String]) {
                 no_opt_bl = true;
             }
             "-T" | "--threads" => {
-                let t = require_flag_val(args, &mut i, flag);
-                threads = Some(parse_threads_arg(t, flag));
+                let flag = args[i].clone();
+                let v = require_arg(args, &mut i, &flag);
+                threads = Some(parse_threads_arg(v, &flag));
             }
             "-h" | "--help" => {
                 print_usage();
@@ -300,11 +294,7 @@ fn cmd_ancestors(args: &[String]) {
         process::exit(1);
     };
 
-    if let Some(t) = threads {
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(t.max(1))
-            .build_global();
-    }
+    init_rayon_pool(threads);
 
     let arch = match read_archive_auto(Path::new(&ip)) {
         Ok(a) => a,
@@ -337,16 +327,20 @@ fn cmd_ancestors(args: &[String]) {
 
     for rep in &reports {
         eprintln!(
-            "[squint ancestors] comp={} | mode={:?} | nodes={} | lnL={:.2} | tree_len={:.4} | bubbles={} | time={:.1} ms",
+            "[squint ancestors] comp={} | mode={:?} | nodes={} | lnL={:.2} | tree_len={:.4} | bubbles={}",
             rep.component_id,
             rep.mode,
             rep.nodes.len(),
             rep.log_likelihood,
             rep.tree_length,
             rep.bubble_profiles.len(),
-            elapsed_ms,
         );
     }
+    eprintln!(
+        "[squint ancestors] total_components={} | total_time={:.1} ms",
+        reports.len(),
+        elapsed_ms,
+    );
 
     if out_fa.is_none() && out_tsv.is_none() && out_json.is_none() {
         print!("{}", write_ancestors_fasta_str(&reports, global_core_only));
@@ -374,6 +368,10 @@ fn cmd_ancestors(args: &[String]) {
 }
 
 fn cmd_inspect(args: &[String]) {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return;
+    }
     let Some(ip) = args.first().filter(|a| !a.starts_with('-')) else {
         eprintln!("Usage: squint inspect <in.hdb|in.hnex>");
         process::exit(1);
@@ -424,50 +422,56 @@ fn main() {
     let mut anc_profiles_path: Option<String> = None;
     let mut anc_json_path: Option<String> = None;
     let mut fixed_tree_path: Option<String> = None;
+    let mut no_opt_bl = false;
     let mut mode_opt: Option<SeqMode> = None;
+    let mut gcode_opt: Option<GeneticCode> = None;
     let mut threads: Option<usize> = None;
     let mut eval_ref = false;
 
     let mut i = 1usize;
     while i < args.len() {
-        let flag = args[i].as_str();
-        match flag {
+        match args[i].as_str() {
             "-h" | "--help" => {
                 print_usage();
                 return;
             }
             "-o" | "--output" => {
-                out_path = Some(require_flag_val(&args, &mut i, flag).to_string());
+                let flag = args[i].clone();
+                out_path = Some(require_arg(&args, &mut i, &flag).to_string());
             }
             "--hnex" => {
-                out_hnex = Some(require_flag_val(&args, &mut i, flag).to_string());
+                out_hnex = Some(require_arg(&args, &mut i, "--hnex").to_string());
             }
             "--hdb" => {
-                out_hdb = Some(require_flag_val(&args, &mut i, flag).to_string());
+                out_hdb = Some(require_arg(&args, &mut i, "--hdb").to_string());
             }
             "-j" | "--json" => {
-                out_json = Some(require_flag_val(&args, &mut i, flag).to_string());
+                let flag = args[i].clone();
+                out_json = Some(require_arg(&args, &mut i, &flag).to_string());
             }
             "--ancestors" => {
                 run_ancestors = true;
             }
             "--anc-fasta" => {
                 run_ancestors = true;
-                anc_fasta_path = Some(require_flag_val(&args, &mut i, flag).to_string());
+                anc_fasta_path = Some(require_arg(&args, &mut i, "--anc-fasta").to_string());
             }
             "--anc-profiles" => {
                 run_ancestors = true;
-                anc_profiles_path = Some(require_flag_val(&args, &mut i, flag).to_string());
+                anc_profiles_path = Some(require_arg(&args, &mut i, "--anc-profiles").to_string());
             }
             "--anc-json" => {
                 run_ancestors = true;
-                anc_json_path = Some(require_flag_val(&args, &mut i, flag).to_string());
+                anc_json_path = Some(require_arg(&args, &mut i, "--anc-json").to_string());
             }
             "--tree" => {
-                fixed_tree_path = Some(require_flag_val(&args, &mut i, flag).to_string());
+                fixed_tree_path = Some(require_arg(&args, &mut i, "--tree").to_string());
+            }
+            "--no-opt-bl" => {
+                no_opt_bl = true;
             }
             "--mode" => {
-                let m = require_flag_val(&args, &mut i, flag);
+                let m = require_arg(&args, &mut i, "--mode");
                 mode_opt = match m.to_ascii_lowercase().as_str() {
                     "auto" => None,
                     "codon" => Some(SeqMode::Codon),
@@ -475,14 +479,26 @@ fn main() {
                     "dna" | "nt" => Some(SeqMode::Dna),
                     "hybrid" | "exon-intron" | "codon+dna" => Some(SeqMode::Hybrid),
                     other => {
-                        eprintln!("Unknown mode '{}'. Expected auto|codon|protein|dna|hybrid.", other);
+                        eprintln!(
+                            "Unknown mode '{}'. Expected auto|codon|protein|dna|hybrid.",
+                            other
+                        );
                         process::exit(1);
                     }
                 };
             }
+            "--gcode" | "--genetic-code" => {
+                let flag = args[i].clone();
+                let g = require_arg(&args, &mut i, &flag);
+                gcode_opt = GeneticCode::parse_spec(g).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    process::exit(1);
+                });
+            }
             "-T" | "--threads" => {
-                let t = require_flag_val(&args, &mut i, flag);
-                threads = Some(parse_threads_arg(t, flag));
+                let flag = args[i].clone();
+                let v = require_arg(&args, &mut i, &flag);
+                threads = Some(parse_threads_arg(v, &flag));
             }
             "--eval-ref" => {
                 eval_ref = true;
@@ -504,11 +520,25 @@ fn main() {
         process::exit(1);
     };
 
-    if let Some(t) = threads {
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(t.max(1))
-            .build_global();
+    // Fail fast on stdout conflict and warn on ignored ASR flags before running full alignment.
+    if run_ancestors
+        && out_path.as_deref() == Some("-")
+        && anc_fasta_path.is_none()
+        && anc_profiles_path.is_none()
+        && anc_json_path.is_none()
+    {
+        eprintln!(
+            "Cannot write both aligned FASTA (-o -) and ancestral FASTA to stdout; pass --anc-fasta <file>."
+        );
+        process::exit(1);
     }
+    if !run_ancestors && (fixed_tree_path.is_some() || no_opt_bl) {
+        eprintln!(
+            "  [Warning] --tree and --no-opt-bl only apply when --ancestors (or --anc-*) is enabled; ignoring."
+        );
+    }
+
+    init_rayon_pool(threads);
 
     let content = match fs::read_to_string(&in_path) {
         Ok(c) => c,
@@ -527,7 +557,7 @@ fn main() {
         process::exit(1);
     }
 
-    let ledger = analyze_unaligned_cohort(&raw_seqs, mode_opt);
+    let ledger = analyze_unaligned_cohort_with_gcode(&raw_seqs, mode_opt, gcode_opt);
     drop(raw_seqs);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -563,18 +593,33 @@ fn main() {
             comp.frameshifts_repaired.len(),
         );
         for hb in &comp.horizon_bubbles {
-            eprintln!(
-                "    -> Coarse Horizon Bubble (step #{}): {}x{} clades, {} vs {} local cols | class={} | Macro-PRIME={:+.2} nats | dHydro={:+.2} | dCharge={:+.2}",
-                hb.tree_merge_step,
-                hb.left_clade_size,
-                hb.right_clade_size,
-                hb.left_col_span,
-                hb.right_col_span,
-                hb.dominant_biophys_class.as_deref().unwrap_or("n/a"),
-                hb.macro_biophys_gain_nats,
-                hb.delta_hydropathy,
-                hb.delta_charge,
-            );
+            if let (Some(d_gc), Some(d_pur)) = (hb.delta_gc, hb.delta_purine) {
+                eprintln!(
+                    "    -> Coarse Horizon Bubble (step #{}): {}x{} clades, {} vs {} local cols | class={} | Macro-PRIME={:+.2} nats | dGC={:+.2} | dPur={:+.2}",
+                    hb.tree_merge_step,
+                    hb.left_clade_size,
+                    hb.right_clade_size,
+                    hb.left_col_span,
+                    hb.right_col_span,
+                    hb.dominant_biophys_class.as_deref().unwrap_or("n/a"),
+                    hb.macro_biophys_gain_nats,
+                    d_gc,
+                    d_pur,
+                );
+            } else {
+                eprintln!(
+                    "    -> Coarse Horizon Bubble (step #{}): {}x{} clades, {} vs {} local cols | class={} | Macro-PRIME={:+.2} nats | dHydro={:+.2} | dCharge={:+.2}",
+                    hb.tree_merge_step,
+                    hb.left_clade_size,
+                    hb.right_clade_size,
+                    hb.left_col_span,
+                    hb.right_col_span,
+                    hb.dominant_biophys_class.as_deref().unwrap_or("n/a"),
+                    hb.macro_biophys_gain_nats,
+                    hb.delta_hydropathy,
+                    hb.delta_charge,
+                );
+            }
         }
         for fs in &comp.frameshifts_repaired {
             eprintln!(
@@ -585,7 +630,20 @@ fn main() {
     }
 
     if eval_ref {
-        if ledger.components.len() == 1 {
+        if ledger.components.len() != 1 {
+            eprintln!(
+                "  [Warning] --eval-ref skipped because alignment produced {} homology components (reference audit requires 1 component).",
+                ledger.components.len()
+            );
+        } else {
+            let has_ref_gaps = ref_aligned
+                .iter()
+                .any(|(_, s)| s.iter().any(|&b| b == b'-' || b == b'.'));
+            if !has_ref_gaps {
+                eprintln!(
+                    "  [Warning] --eval-ref input has no gap characters ('-'/'.'); equal-length unaligned sequences will trivially score 1.0."
+                );
+            }
             if let Some((prec, rec, f1, tc)) = evaluate_against_reference_msa(
                 &ref_aligned,
                 &ledger.components[0].aligned_fasta,
@@ -601,11 +659,6 @@ fn main() {
                     "  [Reference MSA Audit] Skipped: input did not contain an aligned reference matrix matching all component sequences."
                 );
             }
-        } else {
-            eprintln!(
-                "  [Reference MSA Audit] Skipped: cohort partitioned into {} independent homology components (--eval-ref requires a single-component cohort).",
-                ledger.components.len()
-            );
         }
     }
 
@@ -613,7 +666,7 @@ fn main() {
     let need_arch = out_hnex.is_some()
         || out_hdb.is_some()
         || run_ancestors
-        || out_path.as_deref().is_some_and(|p| {
+        || out_path.as_deref().map_or(false, |p| {
             let low = p.to_ascii_lowercase();
             low.ends_with(".hnex")
                 || low.ends_with(".snex")
@@ -628,6 +681,7 @@ fn main() {
         arch_opt = Some(HierarchicalArchive::from_ledger(&ledger));
     }
 
+    let wrote_fasta_stdout = out_path.as_deref() == Some("-");
     if let Some(f_path) = out_path {
         let low = f_path.to_ascii_lowercase();
         if low.ends_with(".hnex")
@@ -649,31 +703,38 @@ fn main() {
                 process::exit(1);
             }
         } else {
-            use std::io::{BufWriter, Write};
-            let file = match fs::File::create(&f_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("Failed to create FASTA '{}': {}", f_path, e);
-                    process::exit(1);
-                }
-            };
-            let mut w = BufWriter::with_capacity(262_144, file);
+            use std::io::{self, BufWriter, Write};
             let multi = ledger.components.len() > 1;
-            for comp in &ledger.components {
-                for (id, seq) in &comp.aligned_fasta {
-                    let res = if multi {
-                        writeln!(w, ">{} component={}\n{}", id, comp.component_id, seq)
-                    } else {
-                        writeln!(w, ">{}\n{}", id, seq)
-                    };
-                    if let Err(e) = res {
-                        eprintln!("Failed to write FASTA '{}': {}", f_path, e);
+            let write_fasta = |w: &mut dyn Write| -> io::Result<()> {
+                for comp in &ledger.components {
+                    for (id, seq) in &comp.aligned_fasta {
+                        if multi {
+                            writeln!(w, ">{} component={}\n{}", id, comp.component_id, seq)?;
+                        } else {
+                            writeln!(w, ">{}\n{}", id, seq)?;
+                        }
+                    }
+                }
+                w.flush()
+            };
+            let res = if f_path == "-" {
+                let stdout = io::stdout();
+                let mut w = BufWriter::with_capacity(262_144, stdout.lock());
+                write_fasta(&mut w)
+            } else {
+                match fs::File::create(&f_path) {
+                    Ok(file) => {
+                        let mut w = BufWriter::with_capacity(262_144, file);
+                        write_fasta(&mut w)
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to create FASTA '{}': {}", f_path, e);
                         process::exit(1);
                     }
                 }
-            }
-            if let Err(e) = w.flush() {
-                eprintln!("Failed to flush FASTA '{}': {}", f_path, e);
+            };
+            if let Err(e) = res {
+                eprintln!("Failed to write FASTA '{}': {}", f_path, e);
                 process::exit(1);
             }
         }
@@ -694,7 +755,10 @@ fn main() {
     }
 
     if let Some(j_path) = out_json {
-        let j = serde_json::to_string_pretty(&ledger).unwrap();
+        let j = serde_json::to_string_pretty(&ledger).unwrap_or_else(|e| {
+            eprintln!("Failed serializing ledger JSON: {e}");
+            process::exit(1);
+        });
         if let Err(e) = fs::write(&j_path, j) {
             eprintln!("Failed to write JSON '{}': {}", j_path, e);
             process::exit(1);
@@ -711,7 +775,7 @@ fn main() {
         let opts = AncestorsOptions {
             fixed_tree_newick,
             component_id: None,
-            optimize_branch_lengths: true,
+            optimize_branch_lengths: !no_opt_bl,
         };
         let reports = match reconstruct_ancestors(arch_opt.as_ref().unwrap(), &opts) {
             Ok(r) => r,
@@ -736,6 +800,12 @@ fn main() {
                 process::exit(1);
             }
         } else if anc_profiles_path.is_none() && anc_json_path.is_none() {
+            if wrote_fasta_stdout {
+                eprintln!(
+                    "Cannot write both aligned FASTA (-o -) and ancestral FASTA to stdout; pass --anc-fasta <file>."
+                );
+                process::exit(1);
+            }
             print!("{}", write_ancestors_fasta_str(&reports, false));
         }
         if let Some(ref p) = anc_profiles_path {
@@ -745,7 +815,10 @@ fn main() {
             }
         }
         if let Some(ref p) = anc_json_path {
-            let j = serde_json::to_string_pretty(&reports).unwrap();
+            let j = serde_json::to_string_pretty(&reports).unwrap_or_else(|e| {
+                eprintln!("Failed serializing ancestral JSON: {e}");
+                process::exit(1);
+            });
             if let Err(e) = fs::write(p, j) {
                 eprintln!("Failed writing ancestral JSON '{p}': {e}");
                 process::exit(1);

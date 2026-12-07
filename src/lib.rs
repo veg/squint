@@ -29,9 +29,14 @@ pub(crate) mod wasm_rayon_shim {
     }
 
     pub trait ParSliceMutExt<T> {
+        fn par_iter_mut(&mut self) -> std::slice::IterMut<'_, T>;
         fn par_chunks_mut(&mut self, chunk_size: usize) -> std::slice::ChunksMut<'_, T>;
     }
     impl<T> ParSliceMutExt<T> for [T] {
+        #[inline]
+        fn par_iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+            self.iter_mut()
+        }
         #[inline]
         fn par_chunks_mut(&mut self, chunk_size: usize) -> std::slice::ChunksMut<'_, T> {
             self.chunks_mut(chunk_size)
@@ -76,6 +81,17 @@ pub fn evaluate_against_reference_msa(
         .iter()
         .map(|(id, s)| (id.as_str(), s.as_bytes()))
         .collect();
+    // Reject duplicate sequence names which would silently corrupt reference-to-inferred lookup
+    if inf_map.len() != ref_aligned.len() {
+        return None;
+    }
+    let mut ref_names: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(ref_aligned.len());
+    for (id, _) in ref_aligned {
+        if !ref_names.insert(id.as_str()) {
+            return None;
+        }
+    }
 
     let n = ref_aligned.len();
     let mut unit_maps: Vec<Vec<usize>> = Vec::with_capacity(n);
@@ -96,86 +112,94 @@ pub fn evaluate_against_reference_msa(
         let orig_ug_bytes: Vec<u8> = aln_s
             .iter()
             .copied()
-            .filter(|&b| b != b'-' && b != b'.' && b != b'?')
+            .filter(|&b| b != b'-' && b != b'.' && b != b'?' && b != b'*')
             .map(norm_nt)
             .collect();
         let inf_ug_bytes: Vec<u8> = inf_s
             .chunks_exact(step)
-            .filter(|sl| sl.iter().all(|&b| b != b'-' && b != b'.' && b != b'?'))
+            .filter(|sl| sl.iter().all(|&b| b != b'-' && b != b'.' && b != b'?' && b != b'*'))
             .flat_map(|sl| sl.iter().copied().map(norm_nt))
             .collect();
         let orig_ug_nt = orig_ug_bytes.len();
         let inf_ug_units = inf_ug_bytes.len() / step;
-        if mode == alphabet::SeqMode::Codon && orig_ug_nt != inf_ug_bytes.len() {
+        let seq_fs: Vec<&transducer::FrameshiftEvent> = frameshifts
+            .iter()
+            .filter(|ev| ev.seq_id == *id_s)
+            .collect();
+        if mode == alphabet::SeqMode::Codon && (!seq_fs.is_empty() || orig_ug_nt != inf_ug_bytes.len()) {
             let mut keep = vec![true; orig_ug_nt];
-            for ev in frameshifts.iter().filter(|ev| ev.seq_id == *id_s) {
-                let end = (ev.nt_pos + ev.phase_shift as usize).min(orig_ug_nt);
-                for k in ev.nt_pos.min(orig_ug_nt)..end {
-                    keep[k] = false;
+            let mut ins_at: Vec<usize> = Vec::new();
+            for ev in &seq_fs {
+                if ev.edit_kind == "del_cod2" {
+                    ins_at.push(ev.nt_pos.min(orig_ug_nt));
+                } else {
+                    let end = (ev.nt_pos + ev.phase_shift as usize).min(orig_ug_nt);
+                    for k in ev.nt_pos.min(orig_ug_nt)..end {
+                        keep[k] = false;
+                    }
                 }
             }
-            let rem: Vec<usize> = keep
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, ok)| if ok { Some(idx) } else { None })
-                .collect();
+            ins_at.sort_unstable();
+            // Build `(orig_nt_idx, expected_byte)` stream after applying both excisions and del_cod2 'N' insertions
+            let mut rem: Vec<(usize, u8)> = Vec::with_capacity(orig_ug_nt + ins_at.len());
+            let mut ins_i = 0usize;
+            for idx in 0..orig_ug_nt {
+                while ins_i < ins_at.len() && ins_at[ins_i] == idx {
+                    rem.push((idx, b'N'));
+                    ins_i += 1;
+                }
+                if keep[idx] {
+                    rem.push((idx, orig_ug_bytes[idx]));
+                }
+            }
+            while ins_i < ins_at.len() {
+                rem.push((orig_ug_nt.saturating_sub(1), b'N'));
+                ins_i += 1;
+            }
             if rem.len() >= inf_ug_bytes.len() && rem.len() - inf_ug_bytes.len() <= 6 {
                 let max_lead = rem.len() - inf_ug_bytes.len();
                 let matched_lead = (0..=max_lead).find(|&lead| {
-                    (0..inf_ug_bytes.len())
-                        .all(|j| orig_ug_bytes[rem[lead + j]] == inf_ug_bytes[j])
+                    (0..inf_ug_bytes.len()).all(|j| rem[lead + j].1 == inf_ug_bytes[j])
                 });
                 let lead = matched_lead.unwrap_or(0);
-                unit_maps.push((0..inf_ug_units).map(|k| rem[lead + 3 * k] / 3).collect());
+                unit_maps.push((0..inf_ug_units).map(|k| rem[lead + 3 * k].0 / 3).collect());
                 continue;
             }
         }
         unit_maps.push((0..inf_ug_units).collect());
     }
 
-    let mut total_tp = 0usize;
-    let mut total_ref = 0usize;
-    let mut total_inf = 0usize;
-
-    for a in 0..n {
-        let (id_a, aln_a) = &ref_aligned[a];
-        let inf_a = *inf_map.get(id_a.as_str())?;
-        for b in (a + 1)..n {
-            let (id_b, aln_b) = &ref_aligned[b];
-            let inf_b = *inf_map.get(id_b.as_str())?;
-            if inf_a.len() != inf_b.len() {
-                return None;
-            }
-
-            let ref_pairs: std::collections::HashSet<(usize, usize)> =
-                alphabet::extract_reference_homologous_pairs(aln_a, aln_b, step)
-                    .into_iter()
-                    .collect();
-            let inf_pairs: std::collections::HashSet<(usize, usize)> =
-                alphabet::extract_reference_homologous_pairs(inf_a, inf_b, step)
-                    .into_iter()
-                    .map(|(ua, ub)| (unit_maps[a][ua], unit_maps[b][ub]))
-                    .collect();
-
-            let tp = ref_pairs.intersection(&inf_pairs).count();
-            total_tp += tp;
-            total_ref += ref_pairs.len();
-            total_inf += inf_pairs.len();
+    let inf_first = *inf_map.get(ref_aligned[0].0.as_str())?;
+    let inf_len = inf_first.len();
+    if inf_len % step != 0 {
+        return None;
+    }
+    let mut inf_slices: Vec<&[u8]> = Vec::with_capacity(n);
+    for (id_s, _) in ref_aligned {
+        let inf_s = *inf_map.get(id_s.as_str())?;
+        if inf_s.len() != inf_len {
+            return None;
         }
+        inf_slices.push(inf_s);
     }
 
     let n_ref_cols = ref_len / step;
     let mut ref_col_set: std::collections::HashSet<Vec<Option<usize>>> =
         std::collections::HashSet::new();
+    let mut ref_col_of_unit: Vec<Vec<usize>> = (0..n).map(|_| Vec::new()).collect();
     let mut cursors = vec![0usize; n];
+    let mut total_ref = 0usize;
     for c in 0..n_ref_cols {
         let mut sig = Vec::with_capacity(n);
         let mut present = 0usize;
         for s in 0..n {
             let sl = &ref_aligned[s].1[c * step..(c + 1) * step];
-            let has = sl.iter().all(|&b| b != b'-' && b != b'.' && b != b'?');
+            let has = sl
+                .iter()
+                .all(|&b| b != b'-' && b != b'.' && b != b'?' && b != b'*');
             if has {
                 sig.push(Some(cursors[s]));
+                ref_col_of_unit[s].push(c);
                 cursors[s] += 1;
                 present += 1;
             } else {
@@ -183,31 +207,89 @@ pub fn evaluate_against_reference_msa(
             }
         }
         if present >= 2 {
+            total_ref += present * (present - 1) / 2;
             ref_col_set.insert(sig);
         }
     }
 
-    let inf_first = inf_map.get(ref_aligned[0].0.as_str())?;
-    let n_inf_cols = inf_first.len() / step;
+    let n_inf_cols = inf_len / step;
     let mut inf_cursors = vec![0usize; n];
     let mut matched_cols = 0usize;
+    let mut total_tp = 0usize;
+    let mut total_inf = 0usize;
+
+    // Fast O(L * n^2) integer-array path when unit_maps are strictly injective (no frameshift edits),
+    // falling back to pair HashSet dedup only when frameshift coordinate remapping is active.
+    let maps_injective = frameshifts.is_empty()
+        && unit_maps
+            .iter()
+            .all(|m| m.windows(2).all(|w| w[0] < w[1]));
+
+    let mut col_present_buf: Vec<(usize, usize)> = Vec::with_capacity(n);
     for c in 0..n_inf_cols {
         let mut sig = Vec::with_capacity(n);
         let mut present = 0usize;
+        col_present_buf.clear();
         for s in 0..n {
-            let inf_s = inf_map.get(ref_aligned[s].0.as_str())?;
-            let sl = &inf_s[c * step..(c + 1) * step];
-            let has = sl.iter().all(|&b| b != b'-' && b != b'.' && b != b'?');
+            let sl = &inf_slices[s][c * step..(c + 1) * step];
+            let has = sl
+                .iter()
+                .all(|&b| b != b'-' && b != b'.' && b != b'?' && b != b'*');
             if has {
-                sig.push(Some(unit_maps[s][inf_cursors[s]]));
+                let mapped_u = unit_maps[s][inf_cursors[s]];
+                sig.push(Some(mapped_u));
+                if maps_injective {
+                    col_present_buf.push((s, mapped_u));
+                }
                 inf_cursors[s] += 1;
                 present += 1;
             } else {
                 sig.push(None);
             }
         }
-        if present >= 2 && ref_col_set.contains(&sig) {
-            matched_cols += 1;
+        if present >= 2 {
+            if ref_col_set.contains(&sig) {
+                matched_cols += 1;
+            }
+            if maps_injective {
+                total_inf += present * (present - 1) / 2;
+                for i in 0..col_present_buf.len() {
+                    let (sa, ua) = col_present_buf[i];
+                    let Some(&rc_a) = ref_col_of_unit[sa].get(ua) else {
+                        continue;
+                    };
+                    for j in (i + 1)..col_present_buf.len() {
+                        let (sb, ub) = col_present_buf[j];
+                        if ref_col_of_unit[sb].get(ub) == Some(&rc_a) {
+                            total_tp += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !maps_injective {
+        total_ref = 0;
+        for a in 0..n {
+            let aln_a = &ref_aligned[a].1;
+            let inf_a = inf_slices[a];
+            for b in (a + 1)..n {
+                let aln_b = &ref_aligned[b].1;
+                let inf_b = inf_slices[b];
+                let ref_pairs: std::collections::HashSet<(usize, usize)> =
+                    alphabet::extract_reference_homologous_pairs(aln_a, aln_b, step)
+                        .into_iter()
+                        .collect();
+                let inf_pairs: std::collections::HashSet<(usize, usize)> =
+                    alphabet::extract_reference_homologous_pairs(inf_a, inf_b, step)
+                        .into_iter()
+                        .map(|(ua, ub)| (unit_maps[a][ua], unit_maps[b][ub]))
+                        .collect();
+                total_tp += ref_pairs.intersection(&inf_pairs).count();
+                total_ref += ref_pairs.len();
+                total_inf += inf_pairs.len();
+            }
         }
     }
 
@@ -295,6 +377,7 @@ pub struct Stage0TaxonQa {
 pub struct Stage0Report {
     pub mode: alphabet::SeqMode,
     pub mito_tga_trp: bool,
+    pub genetic_code_id: u8,
     pub total_sequences: usize,
     pub admitted_sequences: usize,
     pub duplicate_count: usize,
@@ -310,24 +393,37 @@ pub struct Stage0Report {
 
 fn extract_sequences_for_stage0(
     input_text: &str,
-) -> Result<(Vec<alphabet::RawSeq>, Vec<(String, Vec<u8>)>, Option<alphabet::SeqMode>), String> {
-    if input_text.contains("BEGIN HOMOLOGY;") {
+) -> Result<
+    (
+        Vec<alphabet::RawSeq>,
+        Vec<(String, Vec<u8>)>,
+        Option<alphabet::SeqMode>,
+        Option<alphabet::GeneticCode>,
+    ),
+    String,
+> {
+    if input_text.to_ascii_uppercase().contains("BEGIN HOMOLOGY;") {
         let arch = storage::read_hnex_str(input_text)?;
         let raw_seqs: Vec<alphabet::RawSeq> = arch
             .seqs
             .iter()
             .map(|s| alphabet::RawSeq {
                 id: s.name.clone(),
-                raw_bytes: s.raw_seq.as_bytes().to_vec(),
+                raw_bytes: s
+                    .orig_input_seq
+                    .as_deref()
+                    .unwrap_or(&s.raw_seq)
+                    .as_bytes()
+                    .to_vec(),
             })
             .collect();
-        return Ok((raw_seqs, Vec::new(), Some(arch.mode)));
+        return Ok((raw_seqs, Vec::new(), Some(arch.mode), Some(arch.genetic_code())));
     }
     let (raw_seqs, ref_aligned) = alphabet::parse_sequences_str(input_text);
     if raw_seqs.is_empty() {
         return Err("No valid sequences found in input.".to_string());
     }
-    Ok((raw_seqs, ref_aligned, None))
+    Ok((raw_seqs, ref_aligned, None, None))
 }
 
 pub fn inspect_stage0_json(
@@ -335,9 +431,21 @@ pub fn inspect_stage0_json(
     mode_str: &str,
     deduplicate: bool,
 ) -> Result<String, String> {
+    inspect_stage0_json_with_gcode(input_text, mode_str, deduplicate, "auto")
+}
+
+pub fn inspect_stage0_json_with_gcode(
+    input_text: &str,
+    mode_str: &str,
+    deduplicate: bool,
+    gcode_str: &str,
+) -> Result<String, String> {
     let explicit_mode = parse_mode_str(mode_str)?;
-    let (raw_seqs, ref_aligned, hnex_mode) = extract_sequences_for_stage0(input_text)?;
-    let gc = alphabet::GeneticCode::for_cohort(&raw_seqs);
+    let explicit_gc = alphabet::GeneticCode::parse_spec(gcode_str)?;
+    let (raw_seqs, ref_aligned, hnex_mode, hnex_gc) = extract_sequences_for_stage0(input_text)?;
+    let gc = explicit_gc
+        .or(hnex_gc)
+        .unwrap_or_else(|| alphabet::GeneticCode::for_cohort(&raw_seqs));
     let mode = explicit_mode
         .or(hnex_mode)
         .unwrap_or_else(|| alphabet::detect_seq_mode(&raw_seqs, &gc));
@@ -519,6 +627,7 @@ pub fn inspect_stage0_json(
     let rep = Stage0Report {
         mode,
         mito_tga_trp: gc.mito_tga_trp,
+        genetic_code_id: gc.table_id,
         total_sequences: raw_seqs.len(),
         admitted_sequences,
         duplicate_count,
@@ -647,12 +756,74 @@ pub fn align_cohort_with_archive(
     mode_str: &str,
     eval_ref: bool,
 ) -> Result<(String, storage::HierarchicalArchive), String> {
+    align_cohort_with_archive_opts(input_text, mode_str, eval_ref, false)
+}
+
+pub fn align_cohort_with_archive_opts(
+    input_text: &str,
+    mode_str: &str,
+    eval_ref: bool,
+    deduplicate: bool,
+) -> Result<(String, storage::HierarchicalArchive), String> {
+    align_cohort_with_archive_opts_gcode(input_text, mode_str, eval_ref, deduplicate, "auto")
+}
+
+pub fn align_cohort_with_archive_opts_gcode(
+    input_text: &str,
+    mode_str: &str,
+    eval_ref: bool,
+    deduplicate: bool,
+    gcode_str: &str,
+) -> Result<(String, storage::HierarchicalArchive), String> {
     let explicit_mode = parse_mode_str(mode_str)?;
-    let (raw_seqs, ref_aligned) = alphabet::parse_sequences_str(input_text);
+    let explicit_gc = alphabet::GeneticCode::parse_spec(gcode_str)?;
+    let (mut raw_seqs, mut ref_aligned, hnex_mode, hnex_gc) =
+        extract_sequences_for_stage0(input_text)?;
+    let eff_explicit_mode = explicit_mode.or(hnex_mode);
+    let eff_explicit_gc = explicit_gc.or(hnex_gc);
     if raw_seqs.is_empty() {
         return Err("No sequences found in input.".to_string());
     }
-    let ledger = multiseq::analyze_unaligned_cohort(&raw_seqs, explicit_mode);
+    if deduplicate {
+        let gc = eff_explicit_gc
+            .clone()
+            .unwrap_or_else(|| alphabet::GeneticCode::for_cohort(&raw_seqs));
+        let eff_mode = eff_explicit_mode.unwrap_or_else(|| alphabet::detect_seq_mode(&raw_seqs, &gc));
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        let mut keep_flags = Vec::with_capacity(raw_seqs.len());
+        for raw in &raw_seqs {
+            let canon: Vec<u8> = raw
+                .raw_bytes
+                .iter()
+                .filter(|b| b.is_ascii_alphabetic())
+                .map(|b| {
+                    let u = b.to_ascii_uppercase();
+                    if eff_mode != alphabet::SeqMode::Protein && u == b'U' {
+                        b'T'
+                    } else {
+                        u
+                    }
+                })
+                .collect();
+            keep_flags.push(seen.insert(canon));
+        }
+        let mut k_idx = 0usize;
+        raw_seqs.retain(|_| {
+            let keep = keep_flags[k_idx];
+            k_idx += 1;
+            keep
+        });
+        if ref_aligned.len() == keep_flags.len() {
+            let mut r_idx = 0usize;
+            ref_aligned.retain(|_| {
+                let keep = keep_flags[r_idx];
+                r_idx += 1;
+                keep
+            });
+        }
+    }
+    let ledger =
+        multiseq::analyze_unaligned_cohort_with_gcode(&raw_seqs, eff_explicit_mode, eff_explicit_gc);
     let arch = storage::HierarchicalArchive::from_ledger(&ledger);
     let ref_audit = if eval_ref && ledger.components.len() == 1 {
         evaluate_against_reference_msa(
@@ -682,6 +853,9 @@ pub fn load_hnex_with_archive(
     let arch = storage::read_hnex_str(hnex_text)?;
     let ui_arch_opt = compact_archive_for_large_ui(&arch);
     let view_arch = ui_arch_opt.as_ref().unwrap_or(&arch);
+    for comp in &view_arch.components {
+        storage::check_render_cell_budget(comp)?;
+    }
     let ledger = view_arch.to_ledger();
     let mut payload = build_align_payload(ledger, view_arch, None);
     payload.rle_blocks_total = arch.components.iter().map(|c| c.blocks.len()).sum();
@@ -768,8 +942,22 @@ pub fn reconstruct_ancestors_json(
     comp_id: i32,
     optimize_branch_lengths: bool,
 ) -> Result<String, String> {
+    reconstruct_ancestors_json_with_tree(arch, comp_id, optimize_branch_lengths, None)
+}
+
+/// Same as `reconstruct_ancestors_json`, optionally pinned to an external Newick topology.
+pub fn reconstruct_ancestors_json_with_tree(
+    arch: &storage::HierarchicalArchive,
+    comp_id: i32,
+    optimize_branch_lengths: bool,
+    fixed_tree_newick: Option<&str>,
+) -> Result<String, String> {
+    let fixed_tree_newick = fixed_tree_newick
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let opts = ancestors::AncestorsOptions {
-        fixed_tree_newick: None,
+        fixed_tree_newick,
         component_id: if comp_id >= 0 {
             Some(comp_id as usize)
         } else {
@@ -814,6 +1002,17 @@ impl WasmSquint {
         inspect_stage0_json(input_text, mode_str, deduplicate).map_err(|e| JsValue::from_str(&e))
     }
 
+    pub fn inspect_stage0_with_gcode(
+        &self,
+        input_text: &str,
+        mode_str: &str,
+        deduplicate: bool,
+        gcode_str: &str,
+    ) -> Result<String, JsValue> {
+        inspect_stage0_json_with_gcode(input_text, mode_str, deduplicate, gcode_str)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
     pub fn align_cohort(
         &mut self,
         input_text: &str,
@@ -824,6 +1023,40 @@ impl WasmSquint {
         self.last_arch = None;
         let (json, arch) = align_cohort_with_archive(input_text, mode_str, eval_ref)
             .map_err(|e| JsValue::from_str(&e))?;
+        self.last_arch = Some(arch);
+        Ok(json)
+    }
+
+    pub fn align_cohort_with_options(
+        &mut self,
+        input_text: &str,
+        mode_str: &str,
+        eval_ref: bool,
+        deduplicate: bool,
+    ) -> Result<String, JsValue> {
+        let (json, arch) =
+            align_cohort_with_archive_opts(input_text, mode_str, eval_ref, deduplicate)
+                .map_err(|e| JsValue::from_str(&e))?;
+        self.last_arch = Some(arch);
+        Ok(json)
+    }
+
+    pub fn align_cohort_with_gcode(
+        &mut self,
+        input_text: &str,
+        mode_str: &str,
+        eval_ref: bool,
+        deduplicate: bool,
+        gcode_str: &str,
+    ) -> Result<String, JsValue> {
+        let (json, arch) = align_cohort_with_archive_opts_gcode(
+            input_text,
+            mode_str,
+            eval_ref,
+            deduplicate,
+            gcode_str,
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
         self.last_arch = Some(arch);
         Ok(json)
     }
@@ -876,6 +1109,35 @@ impl WasmSquint {
         reconstruct_ancestors_json(arch, comp_id, optimize_branch_lengths)
             .map_err(|e| JsValue::from_str(&e))
     }
+
+    pub fn reconstruct_ancestors_with_tree(
+        &self,
+        comp_id: i32,
+        optimize_branch_lengths: bool,
+        fixed_tree_newick: &str,
+    ) -> Result<String, JsValue> {
+        let arch = self.last_arch.as_ref().ok_or_else(|| {
+            JsValue::from_str("No alignment archive loaded in WASM worker cache.")
+        })?;
+        reconstruct_ancestors_json_with_tree(
+            arch,
+            comp_id,
+            optimize_branch_lengths,
+            Some(fixed_tree_newick),
+        )
+        .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.last_arch = None;
+        clear_global_caches();
+    }
+}
+
+/// Flush process-global path-partition memoization tables across transducer and hybrid engines.
+pub fn clear_global_caches() {
+    transducer::clear_transducer_path_cache();
+    hybrid::clear_hybrid_path_cache();
 }
 
 #[cfg(test)]
@@ -2091,11 +2353,14 @@ mod tests {
             macro_biophys_gain_nats: 2.34,
             delta_hydropathy: -0.45,
             delta_charge: 0.12,
+            delta_gc: None,
+            delta_purine: None,
         };
 
         CohortHomologyLedger {
             mode: SeqMode::Protein,
             mito_tga_trp: false,
+            genetic_code_id: 1,
             num_sequences: 4,
             raw_null_cohort_nats: 320.0,
             provenance_cohort_nats: 180.0,
@@ -2108,6 +2373,12 @@ mod tests {
                 root_node_id: 6,
                 tree_nodes,
                 unaligned_seqs: vec![
+                    ("A1".into(), strip_gaps(row_a1)),
+                    ("A2".into(), strip_gaps(row_a2)),
+                    ("B1".into(), strip_gaps(row_b1)),
+                    ("B2".into(), strip_gaps(row_b2)),
+                ],
+                orig_input_seqs: vec![
                     ("A1".into(), strip_gaps(row_a1)),
                     ("A2".into(), strip_gaps(row_a2)),
                     ("B1".into(), strip_gaps(row_b1)),
@@ -3334,16 +3605,32 @@ mod tests {
         );
 
         let mut keep = vec![true; fs_nt.len()];
+        let mut ins_at: Vec<usize> = Vec::new();
         for ev in &comp.frameshifts_repaired {
-            for idx in ev.nt_pos..(ev.nt_pos + ev.phase_shift as usize).min(fs_nt.len()) {
-                keep[idx] = false;
+            if ev.edit_kind == "del_cod2" {
+                ins_at.push(ev.nt_pos.min(fs_nt.len()));
+            } else {
+                for idx in ev.nt_pos..(ev.nt_pos + ev.phase_shift as usize).min(fs_nt.len()) {
+                    keep[idx] = false;
+                }
             }
         }
-        let expected_repaired: Vec<u8> = fs_nt
-            .iter()
-            .zip(keep.iter())
-            .filter_map(|(&b, &k)| if k { Some(b) } else { None })
-            .collect();
+        ins_at.sort_unstable();
+        let mut expected_repaired: Vec<u8> = Vec::with_capacity(fs_nt.len() + ins_at.len());
+        let mut ins_i = 0usize;
+        for (idx, (&b, &k)) in fs_nt.iter().zip(keep.iter()).enumerate() {
+            while ins_i < ins_at.len() && ins_at[ins_i] == idx {
+                expected_repaired.push(b'N');
+                ins_i += 1;
+            }
+            if k {
+                expected_repaired.push(b);
+            }
+        }
+        while ins_i < ins_at.len() {
+            expected_repaired.push(b'N');
+            ins_i += 1;
+        }
         let fs_aln = comp
             .aligned_fasta
             .iter()
@@ -3356,7 +3643,7 @@ mod tests {
             .collect();
         assert_eq!(
             fs_ungapped, expected_repaired,
-            "Repaired FS_COMP sequence did not match strict excised subsequence"
+            "Repaired FS_COMP sequence did not match exact frameshift edit replay"
         );
         assert!(
             comp.num_global_fine_cols >= 88,
@@ -4256,5 +4543,1485 @@ ACGTBDHVACGTBDHVACGTACGTACGTBDHVACGTACGTACGA
                 orig.to_bits()
             );
         }
+    }
+
+    #[test]
+    fn test_ancestors_zero_length_branch_optimization() {
+        // Two divergent clades separated by an explicit 0.0-length internal branch in --tree.
+        let s_a = "MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELKAYKSELEEQLTP";
+        let s_b = "MKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRALMDETMKELKAYKSELEEQLTA";
+        let s_c = "MRILFAAILITFLSGCQAKIEQAIETDPDPDLRQQTDWQAGQRWEMALGRYWDYMRWVQTMADQVQDDLLSSQITQELKAMMDETMKDLKSYKSDLEEQLTP";
+        let s_d = "MRILFAAILITFLSGCQAKIEQAIETDPDPDLRQQTDWQAGQRWEMALGRYWDYMRWVQTMADQVQDDLLSSQITQELKAMMDETMKDLKSYKSDLEEQLTA";
+        let fasta = format!(">A\n{s_a}\n>B\n{s_b}\n>C\n{s_c}\n>D\n{s_d}\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let opts = crate::ancestors::AncestorsOptions {
+            fixed_tree_newick: Some("((A:0.05,B:0.05):0.0,(C:0.05,D:0.05):0.0);".to_string()),
+            component_id: None,
+            optimize_branch_lengths: true,
+        };
+        let reps = crate::ancestors::reconstruct_ancestors(&arch, &opts).unwrap();
+        let rep = &reps[0];
+        assert!(rep.log_likelihood.is_finite(), "lnL must remain finite");
+        assert!(
+            rep.tree_length > 0.25,
+            "ML must recover non-zero divergence from 0.0-length starting branch, got tree_length={}",
+            rep.tree_length
+        );
+    }
+
+    #[test]
+    fn test_ancestors_fitch_two_pass_no_overinsertion() {
+        // Construct a 4-taxon GlobalFine alignment where col 10 is present only in leaf A (deleted in B, C, D).
+        let core = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let mut s_a = core.to_string();
+        s_a.insert(10, 'W');
+        let fasta = format!(">A\n{s_a}\n>B\n{core}\n>C\n{core}\n>D\n{core}\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let opts = crate::ancestors::AncestorsOptions {
+            fixed_tree_newick: Some("((A:0.1,B:0.1):0.1,(C:0.1,D:0.1):0.1);".to_string()),
+            component_id: None,
+            optimize_branch_lengths: false,
+        };
+        let reps = crate::ancestors::reconstruct_ancestors(&arch, &opts).unwrap();
+        let rep = &reps[0];
+        // Find the column that contains only A's inserted 'W' (occupancy 1 across the 4 leaves).
+        let ab_node = rep
+            .nodes
+            .iter()
+            .find(|n| n.descendant_leaves.len() == 2 && n.descendant_leaves.contains(&"A".to_string()))
+            .expect("Expected internal node (A,B)");
+        let aligned_map: std::collections::HashMap<_, _> =
+            ledger.components[0].aligned_fasta.iter().cloned().collect();
+        let n_cols = aligned_map["A"].len();
+        let mut checked_singleton = false;
+        for c in 0..n_cols {
+            let occ = ["A", "B", "C", "D"]
+                .iter()
+                .filter(|&&k| {
+                    let ch = aligned_map[k].as_bytes()[c];
+                    ch != b'-' && ch != b'.'
+                })
+                .count();
+            if occ == 1 {
+                checked_singleton = true;
+                assert!(
+                    !ab_node.sites[c].present,
+                    "Two-pass Fitch must resolve ambiguous {{P,G}} at (A,B) to parent Gap (not over-insert) at col {c}"
+                );
+            }
+        }
+        assert!(checked_singleton, "Expected at least one singleton insertion column");
+    }
+
+    #[test]
+    fn test_telescoping_codon_detailed_balance_and_stationarity() {
+        use crate::models::{build_mechanistic_aa_matrix_for_gc, build_telescoping_codon_matrix};
+        let codes = [
+            GeneticCode::standard(),
+            GeneticCode::mitochondrial_tga_trp(),
+            GeneticCode::vertebrate_mitochondrial(),
+        ];
+        assert_eq!(codes[2].num_sense, 60);
+        for gc in &codes {
+            let k = gc.num_sense;
+            // Non-uniform stationary distribution to stress-test Sinkhorn balancing
+            let mut pi = vec![0.0f64; k];
+            for (i, v) in pi.iter_mut().enumerate() {
+                *v = 0.5 + ((i * 17 + 3) % 11) as f64;
+            }
+            let sum_pi: f64 = pi.iter().sum();
+            for v in &mut pi {
+                *v /= sum_pi;
+            }
+            let mut pi_aa = [0.0f64; 20];
+            for c in 0..k {
+                pi_aa[gc.sense_to_aa[c] as usize] += pi[c];
+            }
+            for &(t_aa, t_syn) in &[(0.15, 0.35), (0.8, 1.5), (2.5, 4.0)] {
+                let p_cod = build_telescoping_codon_matrix(t_aa, t_syn, &pi, gc);
+                let p_aa = build_mechanistic_aa_matrix_for_gc(t_aa, &pi_aa, Some(gc));
+                // 1. Row-stochasticity and non-negativity
+                for c1 in 0..k {
+                    let row_sum: f64 = (0..k).map(|c2| p_cod[c1 * k + c2]).sum();
+                    assert!(
+                        (row_sum - 1.0).abs() < 1e-10,
+                        "Row sum != 1 (k={k}, t_aa={t_aa}): {row_sum}"
+                    );
+                    for c2 in 0..k {
+                        assert!(p_cod[c1 * k + c2] >= -1e-15);
+                    }
+                }
+                // 2. Detailed balance: pi(c1) P(c2|c1) == pi(c2) P(c1|c2)
+                let mut max_db = 0.0f64;
+                for c1 in 0..k {
+                    for c2 in (c1 + 1)..k {
+                        let lhs = pi[c1] * p_cod[c1 * k + c2];
+                        let rhs = pi[c2] * p_cod[c2 * k + c1];
+                        max_db = max_db.max((lhs - rhs).abs());
+                    }
+                }
+                assert!(
+                    max_db < 1e-10,
+                    "Detailed balance violated (k={k}, t_aa={t_aa}, t_syn={t_syn}): max_err={max_db:.3e}"
+                );
+                // 3. Exact stationarity: pi * P == pi
+                let mut max_stat = 0.0f64;
+                for c2 in 0..k {
+                    let post: f64 = (0..k).map(|c1| pi[c1] * p_cod[c1 * k + c2]).sum();
+                    max_stat = max_stat.max((post - pi[c2]).abs());
+                }
+                assert!(
+                    max_stat < 1e-10,
+                    "Stationarity violated (k={k}): max_err={max_stat:.3e}"
+                );
+                // 4. Exact AA marginal lumpability for every codon c1 -> target AA a2
+                let mut max_aa_err = 0.0f64;
+                for c1 in 0..k {
+                    let a1 = gc.sense_to_aa[c1] as usize;
+                    for a2 in 0..20 {
+                        let block_sum: f64 = (0..k)
+                            .filter(|&c2| gc.sense_to_aa[c2] as usize == a2)
+                            .map(|c2| p_cod[c1 * k + c2])
+                            .sum();
+                        max_aa_err = max_aa_err.max((block_sum - p_aa[a1 * 20 + a2]).abs());
+                    }
+                }
+                assert!(
+                    max_aa_err < 1e-10,
+                    "AA marginal mismatch (k={k}): max_err={max_aa_err:.3e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_matrix_exp_true_inf_norm_accuracy() {
+        use crate::models::{build_purine_pyrimidine_nt_generator, matrix_exp_stochastic};
+        let pi = [0.35, 0.15, 0.20, 0.30];
+        let q = build_purine_pyrimidine_nt_generator(&pi);
+        let p4 = matrix_exp_stochastic(&q, 4, 4.0);
+        let p8 = matrix_exp_stochastic(&q, 4, 8.0);
+        let mut max_err = 0.0f64;
+        for i in 0..4 {
+            let rsum: f64 = (0..4).map(|j| p8[i * 4 + j]).sum();
+            assert!((rsum - 1.0).abs() < 1e-12);
+            for j in 0..4 {
+                let prod: f64 = (0..4).map(|k| p4[i * 4 + k] * p4[k * 4 + j]).sum();
+                max_err = max_err.max((prod - p8[i * 4 + j]).abs());
+            }
+        }
+        assert!(
+            max_err < 1e-10,
+            "Semigroup identity P(4)^2 == P(8) failed: max_err={max_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_codon_regimes_monotone_and_skeleton_bounds() {
+        let regs = crate::transducer::candidate_regimes(SeqMode::Codon);
+        assert_eq!(regs.len(), 13);
+        for w in regs.windows(2) {
+            assert!(
+                w[0].t_primary <= w[1].t_primary
+                    && (w[0].t_primary < w[1].t_primary || w[0].t_syn <= w[1].t_syn),
+                "Codon regimes must be monotonically sorted by (t_primary, t_syn): {:?} vs {:?}",
+                (w[0].t_primary, w[0].t_syn),
+                (w[1].t_primary, w[1].t_syn)
+            );
+        }
+    }
+
+    #[test]
+    fn test_frameshift_delcod2_lossless_orig_seq_roundtrip() {
+        let gc = GeneticCode::standard();
+        // Build a 60-codon template with diverse codons
+        let mut template = String::new();
+        for c in 0..60 {
+            template.push_str(&gc.codon_to_string(((c * 13 + 7) % gc.num_sense) as u8));
+        }
+        // Mutant has a 1-nt deletion inside codon 20 and a compensating 1-nt insertion inside codon 38
+        let mut mut_nt = template.clone();
+        mut_nt.remove(20 * 3 + 1);
+        mut_nt.insert(38 * 3, 'G');
+        assert_eq!(mut_nt.len(), template.len());
+
+        let fasta = format!(">Ref1\n{template}\n>Ref2\n{template}\n>Mut\n{mut_nt}\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Codon));
+        assert_eq!(ledger.components.len(), 1);
+        let comp = &ledger.components[0];
+        assert!(
+            comp.frameshifts_repaired
+                .iter()
+                .any(|ev| ev.seq_id == "Mut" && ev.edit_kind == "del_cod2"),
+            "Expected a DelCod2 repair event with edit_kind='del_cod2', got {:?}",
+            comp.frameshifts_repaired
+        );
+
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let mut_arch = arch.seqs.iter().find(|s| s.name == "Mut").unwrap();
+        assert_eq!(
+            mut_arch.orig_input_seq.as_deref(),
+            Some(mut_nt.as_str()),
+            "orig_input_seq must preserve unmodified raw input nucleotide string"
+        );
+
+        // Round-trip through .hnex
+        let hnex = crate::storage::write_hnex_str(&arch);
+        let arch_hnex = crate::storage::read_hnex_str(&hnex).unwrap();
+        let mut_hnex = arch_hnex.seqs.iter().find(|s| s.name == "Mut").unwrap();
+        assert_eq!(mut_hnex.orig_input_seq.as_deref(), Some(mut_nt.as_str()));
+        assert!(arch_hnex.components[0]
+            .frameshifts_repaired
+            .iter()
+            .any(|ev| ev.edit_kind == "del_cod2"));
+
+        // Round-trip through .hdb
+        let tmp_hdb = std::env::temp_dir().join("squint_test_delcod2_roundtrip.hdb");
+        crate::storage::write_hdb_file(&tmp_hdb, &arch).unwrap();
+        let arch_hdb = crate::storage::read_hdb_file(&tmp_hdb).unwrap();
+        let _ = std::fs::remove_file(&tmp_hdb);
+        let mut_hdb = arch_hdb.seqs.iter().find(|s| s.name == "Mut").unwrap();
+        assert_eq!(mut_hdb.orig_input_seq.as_deref(), Some(mut_nt.as_str()));
+        assert!(arch_hdb.components[0]
+            .frameshifts_repaired
+            .iter()
+            .any(|ev| ev.edit_kind == "del_cod2"));
+    }
+
+    #[test]
+    fn test_frameshift_m4_fourth_position_and_deferred_terminal_stop() {
+        let gc = GeneticCode::standard();
+        let mut template = String::new();
+        for c in 0..50 {
+            template.push_str(&gc.codon_to_string(((c * 11 + 5) % gc.num_sense) as u8));
+        }
+        // Append a frame-0 terminal stop codon (len % 3 == 0) and verify EncodedSeq does not clip nt_tokens prematurely
+        let mut with_stop = template.clone();
+        with_stop.push_str("TAA");
+        let raw_stop = RawSeq {
+            id: "StopTest".to_string(),
+            raw_bytes: with_stop.as_bytes().to_vec(),
+        };
+        let enc_stop = EncodedSeq::from_raw(&raw_stop, SeqMode::Codon, &gc);
+        assert_eq!(
+            enc_stop.nt_tokens.len(),
+            with_stop.len(),
+            "nt_tokens must preserve trailing stop bases before frameshift repair"
+        );
+        assert_eq!(enc_stop.orig_raw_seq, with_stop);
+
+        // Test 4th-position insertion (skip=3) in m4_score: insert 'C' right after codon 25 (index 78)
+        let mut mut4 = template.clone();
+        mut4.insert(25 * 3 + 3, 'C');
+        let ref_raw = RawSeq {
+            id: "Ref".to_string(),
+            raw_bytes: template.as_bytes().to_vec(),
+        };
+        let mut_raw = RawSeq {
+            id: "Mut4".to_string(),
+            raw_bytes: mut4.as_bytes().to_vec(),
+        };
+        let ref_enc = EncodedSeq::from_raw(&ref_raw, SeqMode::Codon, &gc);
+        let mut_enc = EncodedSeq::from_raw(&mut_raw, SeqMode::Codon, &gc);
+        let repaired = crate::transducer::attempt_frameshift_repair(&ref_enc, &mut_enc, &gc);
+        assert!(
+            repaired.is_some(),
+            "attempt_frameshift_repair must detect and repair a 4th-position single-base insertion"
+        );
+    }
+
+    #[test]
+    fn test_hybrid_coding_posterior_archive_roundtrip() {
+        // Construct an exon with synonymous 3rd-position wobble divergence (30% wobble subs, 0 AA subs)
+        // flanked by a divergent non-coding intron so Hybrid mode strongly classifies exon columns as coding.
+        let exon_codons_1 = [
+            "GCT", "GGA", "CCT", "ACT", "GTT", "CTT", "CGT", "TCT", "GCT", "GGA",
+            "CCT", "ACT", "GTT", "CTT", "CGT", "TCT", "TTC", "TAC", "CAC", "AAC",
+            "GAC", "GAA", "CAA", "AAA", "ATT", "GCT", "GGA", "CCT", "ACT", "GTT",
+            "CTT", "CGT", "TCT", "TTC", "TAC", "CAC", "AAC", "GAC", "GAA", "CAA",
+        ];
+        let exon_codons_2 = [
+            "GCC", "GGG", "CCC", "ACC", "GTC", "CTC", "CGC", "TCC", "GCA", "GGC",
+            "CCA", "ACA", "GTA", "CTA", "CGA", "TCA", "TTT", "TAT", "CAT", "AAT",
+            "GAT", "GAG", "CAG", "AAG", "ATC", "GCG", "GGT", "CCG", "ACG", "GTG",
+            "CTG", "CGG", "TCG", "TTT", "TAT", "CAT", "AAT", "GAT", "GAG", "CAG",
+        ];
+        let exon1: String = exon_codons_1.concat();
+        let exon2: String = exon_codons_2.concat();
+        let intron1 = "GTAAGTCTAGCTGATCGATCGATCGATCGTAGCTAGCTAG";
+        let intron2 = "GTACGTCTCGCTAATCGATCAATCGTTCGAAGCTAGCAAG";
+        let s1 = format!("{exon1}{intron1}{exon1}");
+        let s2 = format!("{exon2}{intron2}{exon2}");
+        // Include identical duplicates/followers to also exercise the n_followers > 0 preservation path
+        let fasta = format!(">H1\n{s1}\n>H2\n{s2}\n>H3\n{s1}\n>H4\n{s2}\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Hybrid));
+        let comp = &ledger.components[0];
+        let max_pcod = comp
+            .columns
+            .iter()
+            .map(|p| p.coding_posterior)
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_pcod > 0.6,
+            "Hybrid cohort with wobble-diverged exons must retain high coding_posterior, got max={max_pcod}"
+        );
+
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let hnex = crate::storage::write_hnex_str(&arch);
+        let arch_hnex = crate::storage::read_hnex_str(&hnex).unwrap();
+        let led_hnex = arch_hnex.to_ledger();
+        let max_pcod_hnex = led_hnex.components[0]
+            .columns
+            .iter()
+            .map(|p| p.coding_posterior)
+            .fold(0.0f64, f64::max);
+        assert!(
+            (max_pcod_hnex - max_pcod).abs() < 1e-2,
+            "coding_posterior must survive .hnex roundtrip: {max_pcod} vs {max_pcod_hnex}"
+        );
+
+        let tmp_hdb = std::env::temp_dir().join("squint_test_hybrid_pcod.hdb");
+        crate::storage::write_hdb_file(&tmp_hdb, &arch).unwrap();
+        let arch_hdb = crate::storage::read_hdb_file(&tmp_hdb).unwrap();
+        let _ = std::fs::remove_file(&tmp_hdb);
+        let led_hdb = arch_hdb.to_ledger();
+        let max_pcod_hdb = led_hdb.components[0]
+            .columns
+            .iter()
+            .map(|p| p.coding_posterior)
+            .fold(0.0f64, f64::max);
+        assert!(
+            (max_pcod_hdb - max_pcod).abs() < 1e-2,
+            "coding_posterior must survive .hdb roundtrip: {max_pcod} vs {max_pcod_hdb}"
+        );
+    }
+
+    #[test]
+    fn test_subset_lca_owner_and_is_hdb_sdb_atomic() {
+        let gjd2_raw =
+            std::fs::read_to_string("docs/examples/tetrapod_gjd2_phase_transition.faa").unwrap();
+        let (seqs, _) = parse_sequences_str(&gjd2_raw);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+
+        // Write to a .sdb extension and verify is_hdb_file detects it via 16-byte header
+        let tmp_sdb = std::env::temp_dir().join("squint_test_atomic.sdb");
+        crate::storage::write_hdb_file(&tmp_sdb, &arch).unwrap();
+        assert!(
+            crate::storage::is_hdb_file(&tmp_sdb),
+            "is_hdb_file must recognize .sdb SQLite archives"
+        );
+        // Atomic overwrite of an existing .sdb file must succeed cleanly
+        crate::storage::write_hdb_file(&tmp_sdb, &arch).unwrap();
+        let loaded = crate::storage::read_archive_auto(&tmp_sdb).unwrap();
+        let _ = std::fs::remove_file(&tmp_sdb);
+        assert_eq!(loaded.seqs.len(), arch.seqs.len());
+
+        // Subset to 4 taxa spanning both sides of the GJD2 bubble and check LineagePrivate leaf ownership
+        let sub_taxa = vec![
+            arch.seqs[0].name.clone(),
+            arch.seqs[1].name.clone(),
+            arch.seqs[arch.seqs.len() - 2].name.clone(),
+            arch.seqs[arch.seqs.len() - 1].name.clone(),
+        ];
+        let spec = crate::storage::SubsetSpec {
+            component_id: Some(0),
+            clade: None,
+            taxa: Some(sub_taxa),
+            region: None,
+            global_core_only: false,
+        };
+        let sub = crate::storage::subset_archive(&arch, &spec).unwrap();
+        let comp = &sub.components[0];
+        let leaf_ids: std::collections::HashSet<usize> = comp
+            .tree_nodes
+            .iter()
+            .filter(|n| n.is_leaf)
+            .map(|n| n.node_id)
+            .collect();
+        for blk in &comp.blocks {
+            if blk.scale == crate::multiseq::ColumnScale::LineagePrivate {
+                assert!(
+                    leaf_ids.contains(&blk.owner_node_id),
+                    "Subset LineagePrivate block must be owned by its surviving leaf node, got owner={}",
+                    blk.owner_node_id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_detect_seq_mode_frame2_and_iupac_bdhv() {
+        // 9-mer "TAACTAAGC" repeated 15x:
+        //   Frame 0: TAA (stop), CTA, AGC -> 15 stops
+        //   Frame 1: AAC, TAA (stop), GCT -> 15 stops
+        //   Frame 2: ACT (Thr), AAG (Lys), CTA (Leu) -> 0 stops
+        let f2_seq = "TAACTAAGC".repeat(15);
+        let raw_f2 = vec![
+            RawSeq {
+                id: "S1".to_string(),
+                raw_bytes: f2_seq.as_bytes().to_vec(),
+            },
+            RawSeq {
+                id: "S2".to_string(),
+                raw_bytes: f2_seq.as_bytes().to_vec(),
+            },
+        ];
+        let gc = GeneticCode::for_cohort(&raw_f2);
+        assert_eq!(
+            crate::alphabet::detect_seq_mode(&raw_f2, &gc),
+            SeqMode::Codon,
+            "detect_seq_mode must recognize stop-free frame 2 over stopped frames 0 and 1"
+        );
+
+        // DNA cohort with IUPAC B, D, H, V ambiguities must not be misclassified as Protein
+        let dna_iupac = "ACGTACGTBDHVACGTACGTBDHVACGTACGTBDHVTAATAG";
+        let raw_dna = vec![
+            RawSeq {
+                id: "D1".to_string(),
+                raw_bytes: dna_iupac.as_bytes().to_vec(),
+            },
+            RawSeq {
+                id: "D2".to_string(),
+                raw_bytes: dna_iupac.as_bytes().to_vec(),
+            },
+        ];
+        let gc_dna = GeneticCode::for_cohort(&raw_dna);
+        assert!(
+            crate::alphabet::detect_seq_mode(&raw_dna, &gc_dna).is_dna_alphabet(),
+            "DNA containing IUPAC B/D/H/V must be classified as DNA/Codon, not Protein"
+        );
+    }
+
+    #[test]
+    fn test_hybrid_banded_corridor_backward_matches_full_grid() {
+        use crate::hybrid::{
+            candidate_hybrid_regimes, compute_hybrid_ln_path_partition, get_hybrid_global_tables,
+            run_hybrid_fb_corridor, TripletCache,
+        };
+        use crate::transducer::{precompute_local_coarse_tilts, CorridorBounds, PreparedSeq, PRIOR_MEAN_LEN};
+
+        let gc = GeneticCode::standard();
+        let exon1 = "GCTGGACCTACTGTTCTTCGTTCTGCTGGACCTACTGTTCTTCGTTCTTTCTACCACAACGACGAA";
+        let exon2 = "GCCGGGCCCACCGTCCTCCGCTCCGCAAGGCCAACAGTACTACGATCATTTTATCATAATGATGAG";
+        let intron1 = "GTAAGTCTAGCTGATCGATCGATCGTAGCTAG";
+        let intron2 = "GTACGTCTCGCTAATCGATCAATCGAAGCTAG";
+        let s1 = format!("{exon1}{intron1}{exon1}");
+        let s2 = format!("{exon2}{intron2}{exon2}");
+        let rx = RawSeq { id: "X".to_string(), raw_bytes: s1.as_bytes().to_vec() };
+        let ry = RawSeq { id: "Y".to_string(), raw_bytes: s2.as_bytes().to_vec() };
+        let px = PreparedSeq::new(EncodedSeq::from_raw(&rx, SeqMode::Hybrid, &gc), &gc);
+        let py = PreparedSeq::new(EncodedSeq::from_raw(&ry, SeqMode::Hybrid, &gc), &gc);
+        let tables = get_hybrid_global_tables(&gc);
+        let tx = TripletCache::for_x(&px, &tables);
+        let ty = TripletCache::for_y(&py, &tables);
+        let lx = px.seq.len();
+        let ly = py.seq.len();
+        let local_coarse_x = precompute_local_coarse_tilts(&px.seq, &tables.dna_coarse_copulas[1], 4);
+
+        // Build a narrow staircase diagonal band (width 18) where j_hi[i+1] > j_hi[i] on nearly every row
+        let band = CorridorBounds::diagonal_band(lx, ly, 18);
+        let full = CorridorBounds::full(lx, ly);
+
+        let fb_band = run_hybrid_fb_corridor(&px, &py, &band, &tx, &ty, &local_coarse_x, &tables, 1, PRIOR_MEAN_LEN, true);
+        let fb_full = run_hybrid_fb_corridor(&px, &py, &full, &tx, &ty, &local_coarse_x, &tables, 1, PRIOR_MEAN_LEN, true);
+
+        // Banded log-likelihood must be strictly finite and very close to full-grid (diagonal pair)
+        assert!(fb_band.ln_prob_y_given_x.is_finite());
+        assert!(
+            (fb_band.ln_prob_y_given_x - fb_full.ln_prob_y_given_x).abs() < 1.0,
+            "Diagonal staircase corridor ln_prob {} diverged from full grid {}",
+            fb_band.ln_prob_y_given_x,
+            fb_full.ln_prob_y_given_x
+        );
+        // Sum of posterior diagonal fine match mass along each row x must match full grid closely
+        let row_sums = |cor: &CorridorBounds, arr: &[f64]| -> Vec<f64> {
+            (0..lx)
+                .map(|r| {
+                    let lo = cor.emit_lo[r];
+                    let hi = cor.emit_hi[r];
+                    let base = cor.emit_offset[r];
+                    (lo..hi).map(|j| arr[base + (j - lo)]).sum()
+                })
+                .collect()
+        };
+        let cov_band = row_sums(&band, &fb_band.post_fine_banded);
+        let cov_full = row_sums(&full, &fb_full.post_fine_banded);
+        let mean_diff_fine: f64 = cov_band
+            .iter()
+            .zip(cov_full.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f64>()
+            / (lx as f64);
+        assert!(
+            mean_diff_fine < 0.03,
+            "Staircase banded fine posterior diverged from full grid: mean_abs_diff={mean_diff_fine:.4}"
+        );
+
+        // Verify HYBRID_PATH_CACHE differentiates distinct prior_mean_len values
+        let reg = candidate_hybrid_regimes()[0];
+        let z_short = compute_hybrid_ln_path_partition(lx, ly, 0, reg, 80.0);
+        let z_long = compute_hybrid_ln_path_partition(lx, ly, 0, reg, 1200.0);
+        assert!(
+            (z_short - z_long).abs() > 1e-4,
+            "HYBRID_PATH_CACHE must not collide across distinct prior_mean_len values: {z_short} vs {z_long}"
+        );
+    }
+
+    #[test]
+    fn test_genetic_code_table_id_cache_isolation_and_archive_roundtrip() {
+        use crate::hybrid::get_hybrid_global_tables;
+        use crate::multiseq::analyze_unaligned_cohort_with_gcode;
+        use crate::storage::{read_hdb_file, read_hnex_str, subset_archive, write_hdb_file, write_hnex_str, HierarchicalArchive, SubsetSpec};
+        use crate::transducer::get_global_regime_tables;
+
+        let gc1 = GeneticCode::from_table_id(1).unwrap();
+        let gc2 = GeneticCode::from_table_id(2).unwrap();
+        let gc4 = GeneticCode::from_table_id(4).unwrap();
+        assert_eq!((gc1.table_id, gc1.num_sense), (1, 61));
+        assert_eq!((gc2.table_id, gc2.num_sense), (2, 60));
+        assert_eq!((gc4.table_id, gc4.num_sense), (4, 62));
+
+        // Verify global regime tables and hybrid tables stay strictly isolated between Table 2 (60) and Table 4 (62)
+        let t2 = get_global_regime_tables(SeqMode::Codon, &gc2);
+        let t4 = get_global_regime_tables(SeqMode::Codon, &gc4);
+        assert_eq!(t2.k_alpha, 60);
+        assert_eq!(t4.k_alpha, 62);
+        assert_eq!(t2.copulas[0].len(), 60 * 60);
+        assert_eq!(t4.copulas[0].len(), 62 * 62);
+        let h2 = get_hybrid_global_tables(&gc2);
+        let h4 = get_hybrid_global_tables(&gc4);
+        assert_eq!(h2.n_sense, 60);
+        assert_eq!(h4.n_sense, 62);
+
+        // Build a vertebrate mitochondrial coding cohort with TGA (Trp), ATA (Met), and terminal AGA (Stop)
+        let mut s1 = String::new();
+        for i in 0..35 {
+            s1.push_str(match i % 5 {
+                0 => "TGA",
+                1 => "ATA",
+                2 => "GCT",
+                3 => "TTC",
+                _ => "CAG",
+            });
+        }
+        s1.push_str("AGA"); // Vertebrate mito terminal stop
+        let mut s2 = s1.clone();
+        s2.replace_range(6..9, "GCC");
+        let s3 = s1.clone();
+        let fasta = format!(">M1\n{s1}\n>M2\n{s2}\n>M3\n{s3}\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+
+        let ledger = analyze_unaligned_cohort_with_gcode(&seqs, Some(SeqMode::Codon), Some(gc2));
+        assert_eq!(ledger.genetic_code_id, 2);
+        let arch = HierarchicalArchive::from_ledger(&ledger);
+        assert_eq!(arch.genetic_code_id, 2);
+        assert_eq!(arch.genetic_code().num_sense, 60);
+
+        // .hnex roundtrip preserves genetic_code_id = 2
+        let hnex = write_hnex_str(&arch);
+        let arch_hnex = read_hnex_str(&hnex).unwrap();
+        assert_eq!(arch_hnex.genetic_code_id, 2);
+        assert_eq!(arch_hnex.genetic_code().num_sense, 60);
+
+        // .hdb roundtrip + subset + ASR all honor genetic_code_id = 2 without panicking on 60 vs 62 dim
+        let tmp_hdb = std::env::temp_dir().join("squint_test_gcode2.hdb");
+        write_hdb_file(&tmp_hdb, &arch).unwrap();
+        let arch_hdb = read_hdb_file(&tmp_hdb).unwrap();
+        let _ = std::fs::remove_file(&tmp_hdb);
+        assert_eq!(arch_hdb.genetic_code_id, 2);
+        let sub = subset_archive(
+            &arch_hdb,
+            &SubsetSpec {
+                taxa: Some(vec!["M1".to_string(), "M2".to_string()]),
+                ..SubsetSpec::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sub.genetic_code_id, 2);
+        let reps = crate::ancestors::reconstruct_ancestors(
+            &arch_hdb,
+            &crate::ancestors::AncestorsOptions::with_defaults(),
+        )
+        .unwrap();
+        assert_eq!(reps[0].nodes.len(), 2);
+        assert!(reps[0].log_likelihood.is_finite());
+    }
+
+    #[test]
+    fn test_validate_archive_rejects_cyclic_nodes_oob_and_preserves_utf8() {
+        use crate::storage::{read_hnex_str, write_hnex_str, HierarchicalArchive};
+
+        // 1. Cyclic NODE graph must return Err (never stack overflow)
+        let cyclic_hnex = "#NEXUS\nBEGIN HOMOLOGY;\n\
+            META version=1 mode=protein mito_tga_trp=false gcode=1 raw_null_nats=10.0 prov_nats=5.0 net_gain_nats=5.0 nseqs=1 ncomps=1;\n\
+            SEQ id=0 name=\"A\" comp=0 local=0 orig_offset=0 len=4 raw=\"ACDE\";\n\
+            COMP id=0 root=0 n_cols=4 n_global=4 n_clade=0 n_priv=0 mean_p_core=1.0 seq_ids=\"0\" newick=\"(A);\";\n\
+            NODE comp=0 id=0 leaf=false label=\"N0\" left=1 right=1 len_l=0.1 len_r=0.1 seq=-;\n\
+            NODE comp=0 id=1 leaf=false label=\"N1\" left=0 right=0 len_l=0.1 len_r=0.1 seq=-;\n\
+            END;\n";
+        let err_cyc = read_hnex_str(cyclic_hnex).unwrap_err();
+        assert!(
+            err_cyc.contains("Cycle"),
+            "Expected cyclic tree rejection, got: {err_cyc}"
+        );
+
+        // 2. Untrusted huge col_len must be rejected before allocating Vec
+        let oom_hnex = "#NEXUS\nBEGIN HOMOLOGY;\n\
+            META version=1 mode=protein mito_tga_trp=false gcode=1 raw_null_nats=10.0 prov_nats=5.0 net_gain_nats=5.0 nseqs=1 ncomps=1;\n\
+            SEQ id=0 name=\"A\" comp=0 local=0 orig_offset=0 len=4 raw=\"ACDE\";\n\
+            COMP id=0 root=0 n_cols=4 n_global=4 n_clade=0 n_priv=0 mean_p_core=1.0 seq_ids=\"0\" newick=\"A;\";\n\
+            NODE comp=0 id=0 leaf=true label=\"A\" left=- right=- len_l=0.0 len_r=0.0 seq=0;\n\
+            BLOCK comp=0 id=0 col_start=0 col_len=999999999 scale=GlobalFine owner=0 segs=\"0:0:0:4\" p_fine=\"1\" p_bub=\"0\";\n\
+            END;\n";
+        let err_oom = read_hnex_str(oom_hnex).unwrap_err();
+        assert!(
+            err_oom.contains("exceeds safe limit"),
+            "Expected safe-limit rejection on huge col_len, got: {err_oom}"
+        );
+
+        // 3. Multi-byte UTF-8 taxon names must round-trip losslessly through .hnex without Latin-1 mojibake
+        let utf8_name = "Homo_sápiens_αβ";
+        let fasta = format!(
+            ">{utf8_name}\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQS\n>Mus_müsculus\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQA\n"
+        );
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = HierarchicalArchive::from_ledger(&ledger);
+        let hnex = write_hnex_str(&arch);
+        let loaded = read_hnex_str(&hnex).unwrap();
+        assert!(
+            loaded.seqs.iter().any(|s| s.name == utf8_name),
+            "UTF-8 taxon name corrupted during .hnex roundtrip: {:?}",
+            loaded.seqs.iter().map(|s| &s.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_phylip_sequential_multiline_parsing() {
+        let phylip = " 3 30\n\
+TaxonA    ACDEFGHIKL\n\
+MNPQRSTVWY\n\
+ACDEFGHIKL\n\
+TaxonB    ACDEFGHIKM\n\
+MNPQRSTVWY\n\
+ACDEFGHIKM\n\
+TaxonC    ACDEFGHIKL\n\
+MNPQRSTVWF\n\
+ACDEFGHIKL\n";
+        let (raw_seqs, aligned) = parse_sequences_str(phylip);
+        assert_eq!(raw_seqs.len(), 3);
+        assert_eq!(aligned.len(), 3);
+        assert_eq!(raw_seqs[0].id, "TaxonA");
+        assert_eq!(
+            std::str::from_utf8(&raw_seqs[0].raw_bytes).unwrap(),
+            "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"
+        );
+        assert_eq!(
+            std::str::from_utf8(&raw_seqs[1].raw_bytes).unwrap(),
+            "ACDEFGHIKMMNPQRSTVWYACDEFGHIKM"
+        );
+        assert_eq!(
+            std::str::from_utf8(&raw_seqs[2].raw_bytes).unwrap(),
+            "ACDEFGHIKLMNPQRSTVWFACDEFGHIKL"
+        );
+    }
+
+    #[test]
+    fn test_frameshift_terminal_delcod2_guarded() {
+        // A clean coding sequence with 2 extra terminal bases should NOT trigger an unlogged DelCod2 'N' splice at the terminus
+        let gc = GeneticCode::standard();
+        let mut template = String::new();
+        for c in 0..45 {
+            template.push_str(&gc.codon_to_string(((c * 13 + 7) % gc.num_sense) as u8));
+        }
+        let with_tail = format!("{template}GC");
+        let r_ref = RawSeq { id: "Ref".to_string(), raw_bytes: template.as_bytes().to_vec() };
+        let r_tar = RawSeq { id: "Tar".to_string(), raw_bytes: with_tail.as_bytes().to_vec() };
+        let enc_ref = EncodedSeq::from_raw(&r_ref, SeqMode::Codon, &gc);
+        let enc_tar = EncodedSeq::from_raw(&r_tar, SeqMode::Codon, &gc);
+        if let Some((repaired, events, _)) = crate::transducer::attempt_frameshift_repair(&enc_ref, &enc_tar, &gc) {
+            // If repaired at all, there must be no unlogged 'N' imputed at the terminal codon
+            let has_n = repaired.token_ascii.contains(&b'N');
+            assert!(
+                !has_n || events.iter().any(|e| e.edit_kind == "del_cod2"),
+                "Terminal DelCod2 must never splice 'N' without logging a del_cod2 FrameshiftEvent"
+            );
+        }
+    }
+
+    #[test]
+    fn test_protein_asr_unit_flux_and_fast_ml_opt() {
+        let fasta = ">A\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRA\n\
+                     >B\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQTLSEQVQEELLSSQVTQELRS\n\
+                     >C\nMRILFAAILITFLSGCQAKIEQAIETDPDPDLRQQTDWQAGQRWEMALGRYWDYMRWVQTMADQVQDDLLSSQITQELKA\n\
+                     >D\nMRILFAAILITFLSGCQAKIEQAIETDPDPDLRQQTDWQAGQRWEMALGRYWDYMRWVQTMADQVQDDLLSSQITQELKS\n\
+                     >E\nMKILWAAILVTFLAGCQAKIEQAVETEPDPELRQQTEWQSGQRWEMALGRFWDYMRWVQTLADQVQEELLSSQITQELRA\n";
+        let (seqs, _) = parse_sequences_str(fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let reps_no_opt = crate::ancestors::reconstruct_ancestors(
+            &arch,
+            &crate::ancestors::AncestorsOptions {
+                fixed_tree_newick: None,
+                component_id: None,
+                optimize_branch_lengths: false,
+            },
+        )
+        .unwrap();
+        let reps_opt = crate::ancestors::reconstruct_ancestors(
+            &arch,
+            &crate::ancestors::AncestorsOptions::with_defaults(),
+        )
+        .unwrap();
+        assert!(reps_opt[0].log_likelihood.is_finite());
+        assert!(
+            reps_opt[0].log_likelihood >= reps_no_opt[0].log_likelihood - 1e-4,
+            "ML branch optimization must not decrease log-likelihood: opt={} vs init={}",
+            reps_opt[0].log_likelihood,
+            reps_no_opt[0].log_likelihood
+        );
+    }
+
+    #[test]
+    fn test_utf8_bom_fasta_and_nexus_parsing() {
+        let bom_fasta = "\u{FEFF}>FirstTaxon\nACGTACGTACGT\n>SecondTaxon\nACGTACGTACGA\n";
+        let (seqs, _) = parse_sequences_str(bom_fasta);
+        assert_eq!(seqs.len(), 2, "UTF-8 BOM must not drop the first FASTA record");
+        assert_eq!(seqs[0].id, "FirstTaxon");
+        assert_eq!(seqs[1].id, "SecondTaxon");
+
+        let bom_nex = "\u{FEFF}#NEXUS\nBEGIN DATA;\nDIMENSIONS NTAX=2 NCHAR=12;\nFORMAT DATATYPE=DNA;\nMATRIX\nT1 ACGTACGTACGT\nT2 ACGTACGTACGA\n;\nEND;\n";
+        let (nseqs, _) = parse_sequences_str(bom_nex);
+        assert_eq!(nseqs.len(), 2, "UTF-8 BOM must not break NEXUS detection");
+        assert_eq!(nseqs[0].id, "T1");
+    }
+
+    #[test]
+    fn test_gcode_mito_ambiguous_error_and_wasm_gcode_api() {
+        let err = GeneticCode::parse_spec("mito").unwrap_err();
+        assert!(
+            err.contains("vert-mito") && err.contains("mito-tga"),
+            "Ambiguous 'mito' spec should guide users to table 2 vs 4, got: {err}"
+        );
+        // Vertebrate mitochondrial sequences with TGA=Trp and ATA=Met
+        let fasta = ">M1\nATGTGAGCAATAATGGCTTTTAAATGAGCAATAATGGCTTTTAAATGAGCAATAATGGCT\n\
+                     >M2\nATGTGAGCAATAATGGCTTTCAAGTGAGCAATAATGGCTTTCAAGTGAGCAATAATGGCT\n";
+        let s0 = crate::inspect_stage0_json_with_gcode(fasta, "codon", false, "2").unwrap();
+        let s0_v: serde_json::Value = serde_json::from_str(&s0).unwrap();
+        assert_eq!(s0_v["genetic_code_id"], 2);
+        let (aln_json, arch) =
+            crate::align_cohort_with_archive_opts_gcode(fasta, "codon", false, false, "2").unwrap();
+        assert_eq!(arch.genetic_code_id, 2);
+        assert!(aln_json.contains("\"genetic_code_id\":2"));
+    }
+
+    #[test]
+    fn test_uniform_5prime_clipped_codon_cohort_reencodes_in_phase() {
+        // 3 homologous sequences all clipped by 1 nt at 5' end (phase 1 is stop-free, frame 0 has 30 TAA stops).
+        // Leading 'T' + 30x "AAGCTAGGCGAT" => frame 1: AAG(K) CTA(L) GGC(G) GAT(D) (0 stops),
+        // frame 0: TAA(STOP) GCT AGG CGA repeated 30 times!
+        let mut orf1 = String::new();
+        for _ in 0..30 {
+            orf1.push_str("AAGCTAGGCGAT");
+        }
+        let s1 = format!("T{orf1}");
+        let s2 = format!("T{}", orf1.replacen("GGC", "GGT", 4));
+        let s3 = format!("T{}", orf1.replacen("GAT", "GAC", 4));
+        let fasta = format!(">A\n{s1}\n>B\n{s2}\n>C\n{s3}\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let gc = GeneticCode::standard();
+        assert_eq!(crate::alphabet::detect_seq_mode(&seqs, &gc), SeqMode::Codon);
+        let ledger = analyze_unaligned_cohort(&seqs, None);
+        assert_eq!(ledger.mode, SeqMode::Codon);
+        assert_eq!(ledger.components.len(), 1);
+        let comp = &ledger.components[0];
+        // All 3 sequences must have been phase-clipped cleanly into frame 1 (no frame-0 TAA stops left)
+        assert_eq!(comp.frameshifts_repaired.len(), 3);
+        assert!(comp
+            .frameshifts_repaired
+            .iter()
+            .all(|e| e.edit_kind == "phase_clip" && e.phase_shift == 1));
+        for (_, unaln) in &comp.unaligned_seqs {
+            assert!(unaln.starts_with("AAGCTA"), "Expected frame-1 ORF, got prefix {}", &unaln[..12]);
+        }
+        // Lossless original input preserved
+        assert_eq!(comp.orig_input_seqs[0].1, s1);
+    }
+
+    #[test]
+    fn test_crafted_archives_rejected_cleanly_no_panic() {
+        let fasta = ">A\nACGTACGTACGTACGTACGT\n>B\nACGTACGTACGTACGTACGA\n>C\nACGTACGTACGTACGTACGG\n";
+        let (seqs, _) = parse_sequences_str(fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Dna));
+        let base_arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        assert!(crate::storage::validate_archive(&base_arch).is_ok());
+
+        // 1. Missing root_node_id
+        let mut bad_root = base_arch.clone();
+        bad_root.components[0].root_node_id = 999;
+        assert!(crate::storage::validate_archive(&bad_root).is_err());
+
+        // 2. Tree node with two parents
+        let mut two_parents = base_arch.clone();
+        if let Some(root_rec) = two_parents.components[0]
+            .tree_nodes
+            .iter_mut()
+            .find(|n| !n.is_leaf)
+        {
+            root_rec.right_node_id = root_rec.left_node_id;
+        }
+        assert!(crate::storage::validate_archive(&two_parents).is_err());
+
+        // 3. Block segment seq_id mismatch with comp.seq_ids[local_seq_idx]
+        let mut bad_seg_sid = base_arch.clone();
+        bad_seg_sid.components[0].blocks[0].segments[0].seq_id = 1;
+        assert!(crate::storage::validate_archive(&bad_seg_sid).is_err());
+
+        // 4. Block segment span != blk.col_len
+        let mut bad_span = base_arch.clone();
+        if bad_span.components[0].blocks[0].col_len > 1 {
+            bad_span.components[0].blocks[0].segments[0].end_pos -= 1;
+            assert!(crate::storage::validate_archive(&bad_span).is_err());
+        }
+
+        // 5. Duplicate COMP in .hnex
+        let hnex = crate::storage::write_hnex_str(&base_arch);
+        let dup_comp_line = hnex
+            .lines()
+            .find(|l| l.trim_start().starts_with("COMP "))
+            .unwrap()
+            .to_string();
+        let bad_hnex = hnex.replacen(&dup_comp_line, &format!("{dup_comp_line}\n{dup_comp_line}"), 1);
+        assert!(crate::storage::read_hnex_str(&bad_hnex).is_err());
+
+        // 6. subset_hdb_file validates and rejects corrupted .hdb cleanly without panicking
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "squint_r3_corrupt_{}.hdb",
+                std::process::id()
+            ));
+            let mut bad_hdb_arch = base_arch.clone();
+            bad_hdb_arch.components[0].root_node_id = 99;
+            crate::storage::write_hdb_file(&tmp, &bad_hdb_arch).unwrap();
+            let sub_res = crate::storage::subset_hdb_file(
+                &tmp,
+                &crate::storage::SubsetSpec {
+                    taxa: Some(vec!["A".to_string(), "B".to_string()]),
+                    ..Default::default()
+                },
+            );
+            let _ = std::fs::remove_file(&tmp);
+            assert!(sub_res.is_err(), "Corrupted .hdb must return Err from subset_hdb_file, not panic");
+        }
+    }
+
+    #[test]
+    fn test_newick_quoted_utf8_and_nonfinite_branch_rejected() {
+        let fasta = ">café\nACGTACGTACGTACGTACGT\n>naïve\nACGTACGTACGTACGTACGA\n>plain\nACGTACGTACGTACGTACGG\n";
+        let (seqs, _) = parse_sequences_str(fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Dna));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+
+        // Quoted UTF-8 Newick labels must decode cleanly (no Latin-1 mojibake)
+        let ok_nwk = "(('café':0.1,'naïve':0.1):0.1,'plain':0.2);";
+        let reps = crate::ancestors::reconstruct_ancestors(
+            &arch,
+            &crate::ancestors::AncestorsOptions {
+                fixed_tree_newick: Some(ok_nwk.to_string()),
+                component_id: None,
+                optimize_branch_lengths: false,
+            },
+        );
+        assert!(reps.is_ok(), "Quoted UTF-8 Newick should succeed: {:?}", reps.err());
+
+        // Non-finite branch lengths ("inf", "NaN") must be rejected
+        for bad_nwk in [
+            "(('café':inf,'naïve':0.1):0.1,'plain':0.2);",
+            "(('café':NaN,'naïve':0.1):0.1,'plain':0.2);",
+        ] {
+            let err = crate::ancestors::reconstruct_ancestors(
+                &arch,
+                &crate::ancestors::AncestorsOptions {
+                    fixed_tree_newick: Some(bad_nwk.to_string()),
+                    component_id: None,
+                    optimize_branch_lengths: false,
+                },
+            );
+            assert!(err.is_err(), "Non-finite Newick branch length must be rejected: {bad_nwk}");
+        }
+    }
+
+    #[test]
+    fn test_unrepaired_frameshift_cohort_keeps_coordinates_in_sync() {
+        // Two sequences that both have interior frame-0 stops and no clean sister in any reading frame:
+        // pairwise alignment must NOT mutate local clones out of sync with `comp_seqs`.
+        let s1 = "ATGGCTTAAGCTATGGCTTAAGCTATGGCTTAAGCTATGGCTTAAGCTATGGCTTAAGCT";
+        let s2 = "ATGGCTTAAGCTATGGCTTAAGCAATGGCTTAAGCTATGGCTTAAGCAATGGCTTAAGCT";
+        let fasta = format!(">Dirty1\n{s1}A\n>Dirty2\n{s2}G\n");
+        let (seqs, _) = parse_sequences_str(&fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Codon));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        assert!(
+            crate::storage::validate_archive(&arch).is_ok(),
+            "Archive from unrepaired dirty codon cohort must have synchronized coordinates"
+        );
+    }
+
+    #[test]
+    fn test_archive_validator_and_ancestors_tree_invariants() {
+        let fasta = ">A\nACGTACGTACGTACGTACGT\n>B\nACGTACGTACGTACGTACGA\n>C\nACGTACGTACGTACGTACGG\n";
+        let (seqs, _) = parse_sequences_str(fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Dna));
+        let base_arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+
+        // 1. Reordered tree_nodes with contiguous node_ids still work cleanly in reconstruct_ancestors
+        let mut reordered = base_arch.clone();
+        reordered.components[0].tree_nodes.reverse();
+        assert!(crate::storage::validate_archive(&reordered).is_ok());
+        assert!(crate::ancestors::reconstruct_ancestors(
+            &reordered,
+            &crate::ancestors::AncestorsOptions {
+                fixed_tree_newick: None,
+                component_id: None,
+                optimize_branch_lengths: false,
+            }
+        )
+        .is_ok());
+
+        // 2. Non-binary internal node (missing right child) must be rejected cleanly
+        let mut unary_int = base_arch.clone();
+        if let Some(nd) = unary_int.components[0]
+            .tree_nodes
+            .iter_mut()
+            .find(|n| !n.is_leaf)
+        {
+            nd.right_node_id = None;
+        }
+        assert!(crate::storage::validate_archive(&unary_int).is_err());
+        assert!(crate::ancestors::reconstruct_ancestors(
+            &unary_int,
+            &crate::ancestors::AncestorsOptions::with_defaults()
+        )
+        .is_err());
+
+        // 3. Block column sum != num_columns must be rejected
+        let mut bad_cols = base_arch.clone();
+        bad_cols.components[0].num_columns += 1;
+        assert!(crate::storage::validate_archive(&bad_cols).is_err());
+
+        // 4. Out-of-bounds bubble interval must be rejected
+        let mut bad_bub = base_arch.clone();
+        let bub_root = bad_bub.components[0].root_node_id;
+        bad_bub.components[0]
+            .horizon_bubbles
+            .push(crate::multiseq::HorizonBubbleReport {
+                tree_merge_step: 1,
+                split_node_id: bub_root,
+                left_node_id: 0,
+                right_node_id: 1,
+                left_clade_size: 1,
+                right_clade_size: 1,
+                left_col_span: 5,
+                right_col_span: 5,
+                left_intervals: vec![(0, 0, 9999)],
+                right_intervals: vec![(1, 0, 5)],
+                dominant_biophys_class: None,
+                macro_biophys_gain_nats: 0.0,
+                delta_hydropathy: 0.0,
+                delta_charge: 0.0,
+                delta_gc: None,
+                delta_purine: None,
+            });
+        assert!(crate::storage::validate_archive(&bad_bub).is_err());
+    }
+
+    #[test]
+    fn test_frameshift_pair_null_uses_raw_pre_repair_sequence() {
+        let gc = GeneticCode::standard();
+        let mut orf = String::new();
+        for c in 0..80 {
+            orf.push_str(&gc.codon_to_string(((c * 17 + 3) % gc.num_sense) as u8));
+        }
+        // Insert 1 nt ('G') in the middle of seq_y to induce a +1 frameshift
+        let mut fs_seq = orf.clone();
+        fs_seq.insert(120, 'G');
+        let rx = RawSeq { id: "X".to_string(), raw_bytes: orf.as_bytes().to_vec() };
+        let ry = RawSeq { id: "Y".to_string(), raw_bytes: fs_seq.as_bytes().to_vec() };
+        let ex = EncodedSeq::from_raw(&rx, SeqMode::Codon, &gc);
+        let ey = EncodedSeq::from_raw(&ry, SeqMode::Codon, &gc);
+
+        let bg_pi = crate::models::default_background_pi(SeqMode::Codon, &gc);
+        let expected_raw_l0_x = SingleSeqNullProfile::compute_with_masks(
+            &ex.tokens,
+            &ex.ambig_masks,
+            ex.alphabet_size(),
+            &bg_pi,
+        )
+        .payload_nats
+            + crate::transducer::geometric_len_nats(ex.len());
+        let expected_raw_l0_y = SingleSeqNullProfile::compute_with_masks(
+            &ey.tokens,
+            &ey.ambig_masks,
+            ey.alphabet_size(),
+            &bg_pi,
+        )
+        .payload_nats
+            + crate::transducer::geometric_len_nats(ey.len())
+            + ((ey.nt_tokens.len() % 3) as f64) * 4.0f64.ln();
+
+        let res = crate::transducer::evaluate_pair_homology(&ex, &ey, &gc, false);
+        assert!(!res.frameshifts.is_empty(), "Expected frameshift repair on inserted nt");
+        assert!(
+            (res.null_joint_nats - (expected_raw_l0_x + expected_raw_l0_y)).abs() < 1e-6,
+            "null_joint_nats ({}) must equal pre-repair raw L0(X)+L0(Y_raw) ({})",
+            res.null_joint_nats,
+            expected_raw_l0_x + expected_raw_l0_y
+        );
+    }
+
+    #[test]
+    fn test_fasta_question_mark_table2_fallback_and_hnex_align() {
+        // 1. FASTA '?' stripped identically to PHYLIP/NEXUS
+        let fa = ">Q1\nACGT??ACGT\n>Q2\nACGT--ACGT\n";
+        let (seqs, _) = parse_sequences_str(fa);
+        assert_eq!(seqs[0].raw_bytes.len(), 8);
+        assert_eq!(seqs[1].raw_bytes.len(), 8);
+
+        // 2. Table 2 internal AGA/AGG stop falls back to Arg (CGA) rather than Tyr (TAC)
+        let gc2 = GeneticCode::vertebrate_mitochondrial();
+        let raw = RawSeq { id: "M".to_string(), raw_bytes: b"ATGAGAGCT".to_vec() };
+        let enc = EncodedSeq::from_raw(&raw, SeqMode::Codon, &gc2);
+        assert!(enc.has_unambiguous_internal_stop);
+        let fallback_aa = gc2.sense_to_aa[enc.tokens[1] as usize];
+        assert_eq!(AA_CHARS[fallback_aa as usize], b'R', "Table 2 AGA stop fallback should map to Arg (R)");
+
+        // 3. align_cohort_with_archive_opts_gcode accepts .hnex cleanly
+        let (seqs2, _) = parse_sequences_str(">A\nACGTACGTACGTACGT\n>B\nACGTACGTACGTACGA\n");
+        let ledger = analyze_unaligned_cohort(&seqs2, Some(SeqMode::Dna));
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let hnex = crate::storage::write_hnex_str(&arch);
+        let res = crate::align_cohort_with_archive_opts_gcode(&hnex, "auto", false, false, "auto");
+        assert!(res.is_ok(), "align_cohort should accept .hnex cleanly: {:?}", res.err());
+    }
+
+    #[test]
+    fn test_region_subset_respects_component_and_hybrid_tilt_cache() {
+        // 1. Duplicate taxon name across two components: --component + --region must match target component
+        let fasta = ">Dup\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQT\n\
+                     >A2\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQS\n\
+                     >Dup\nMNVYPKDFHGRTLICSQWENMPYKFQHDGLIRTSVWCEPMNYAKFDHGRTLCSQWEPYKF\n\
+                     >B2\nMNVYPKDFHGRTLICSQWENMPYKFQHDGLIRTSVWCEPMNYAKFDHGRTLCSQWEPYKW\n";
+        let (seqs, _) = parse_sequences_str(fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        if ledger.components.len() >= 2 {
+            let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+            let sub = crate::storage::subset_archive(
+                &arch,
+                &crate::storage::SubsetSpec {
+                    component_id: Some(1),
+                    region: Some(("Dup".to_string(), 1, 10)),
+                    ..Default::default()
+                },
+            );
+            assert!(sub.is_ok(), "Region lookup with --component 1 must find Dup in component 1: {:?}", sub.err());
+        }
+
+        // 2. Hybrid mode tilt caching via PreparedSeq::local_coarse_locks
+        let hfa = ">H1\nATGAAAGCGCTGGCCGGTTTTACCGATGAACAGTACCTGAAAGCCATGGACGAA\n\
+                   >H2\nATGAAAGCCCTGGCTGGATTCACCGACGAGCAATACCTGAAGGCTATGGACGAG\n";
+        let (hseqs, _) = parse_sequences_str(hfa);
+        let hled = analyze_unaligned_cohort(&hseqs, Some(SeqMode::Hybrid));
+        assert_eq!(hled.mode, SeqMode::Hybrid);
+        assert_eq!(hled.components.len(), 1);
+    }
+
+    #[test]
+    fn test_storage_render_limits_nan_and_euler_descendants() {
+        use crate::storage::{
+            ArchComponent, ArchSeq, BlockSegment, CollinearBlock, HierarchicalArchive,
+            read_hnex_str, render_component_matrix, validate_archive,
+        };
+        use crate::multiseq::{ColumnScale, TreeNodeRecord};
+
+        // 1. Parse-time cell-budget rejection: 10_000_000 cols x 100 seqs exceeds MAX_RENDER_CELLS (500M)
+        let mut crafted = String::from("#NEXUS\nBEGIN HOMOLOGY;\n");
+        crafted.push_str(
+            "    META version=1 mode=dna mito_tga_trp=false gcode=1 raw_null_nats=0.0 prov_nats=0.0 net_gain_nats=0.0 nseqs=100 ncomps=1;\n",
+        );
+        for i in 0..100 {
+            crafted.push_str(&format!(
+                "    SEQ id={i} name=\"T{i}\" comp=0 local={i} orig_offset=0 len=1 raw=\"A\";\n"
+            ));
+        }
+        let seq_ids_csv = (0..100).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        crafted.push_str(&format!(
+            "    COMP id=0 root=0 n_cols=10000000 n_global=10000000 n_clade=0 n_priv=0 mean_p_core=1.0 seq_ids=\"{seq_ids_csv}\" newick=\"T0;\";\n"
+        ));
+        crafted.push_str(
+            "    NODE comp=0 id=0 leaf=true label=\"T0\" left=- right=- len_l=0.0 len_r=0.0 seq=0;\n",
+        );
+        crafted.push_str(
+            "    BLOCK comp=0 id=0 col_start=0 col_len=10000000 scale=global_fine owner=0 segs=\"\" p_fine=\"\" p_bub=\"\";\n",
+        );
+        crafted.push_str("END;\n");
+        let parsed = read_hnex_str(&crafted);
+        let err_msg = parsed.expect_err("10M cols empty-segment .hnex must be rejected before allocating render buffers");
+        assert!(
+            err_msg.contains("zero segments") || err_msg.contains("safe limit"),
+            "Expected parse-time empty-segment/column limit error, got: {err_msg}"
+        );
+
+        // 2. Build a small valid 3-taxon archive with clade C=(A,B) and outgroup O
+        let make_base = || HierarchicalArchive {
+            format_version: 1,
+            mode: SeqMode::Dna,
+            mito_tga_trp: false,
+            genetic_code_id: 1,
+            raw_null_cohort_nats: 0.0,
+            provenance_cohort_nats: 0.0,
+            net_cohort_gain_nats: 0.0,
+            seqs: vec![
+                ArchSeq { seq_id: 0, name: "A".into(), comp_id: 0, local_seq_idx: 0, orig_offset: 0, seq_len: 4, raw_seq: "ACGT".into(), orig_input_seq: None },
+                ArchSeq { seq_id: 1, name: "B".into(), comp_id: 0, local_seq_idx: 1, orig_offset: 0, seq_len: 2, raw_seq: "AC".into(), orig_input_seq: None },
+                ArchSeq { seq_id: 2, name: "O".into(), comp_id: 0, local_seq_idx: 2, orig_offset: 0, seq_len: 2, raw_seq: "TT".into(), orig_input_seq: None },
+            ],
+            components: vec![ArchComponent {
+                comp_id: 0,
+                seq_ids: vec![0, 1, 2],
+                root_node_id: 4,
+                mean_core_posterior: 0.9,
+                newick_tree: "((A:0.1,B:0.1)Clade_AB:0.2,O:0.2)Root;".into(),
+                tree_nodes: vec![
+                    TreeNodeRecord { node_id: 0, is_leaf: true, label: "A".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(0) },
+                    TreeNodeRecord { node_id: 1, is_leaf: true, label: "B".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(1) },
+                    TreeNodeRecord { node_id: 2, is_leaf: true, label: "O".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(2) },
+                    TreeNodeRecord { node_id: 3, is_leaf: false, label: "Clade_AB".into(), left_node_id: Some(0), right_node_id: Some(1), len_left: 0.1, len_right: 0.1, local_seq_idx: None },
+                    TreeNodeRecord { node_id: 4, is_leaf: false, label: "Root".into(), left_node_id: Some(3), right_node_id: Some(2), len_left: 0.2, len_right: 0.2, local_seq_idx: None },
+                ],
+                num_columns: 4,
+                num_global_fine_cols: 0,
+                num_clade_local_cols: 4,
+                num_lineage_private_cols: 0,
+                blocks: vec![
+                    CollinearBlock {
+                        block_id: 0,
+                        col_start: 0,
+                        col_len: 2,
+                        scale: ColumnScale::CladeLocalFine,
+                        owner_node_id: 3,
+                        fine_posteriors: vec![0.9, 0.9],
+                        bubble_posteriors: vec![0.0, 0.0],
+                        coding_posteriors: vec![0.0, 0.0],
+                        segments: vec![
+                            BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 0, end_pos: 2 },
+                            BlockSegment { local_seq_idx: 1, seq_id: 1, start_pos: 0, end_pos: 2 },
+                        ],
+                    },
+                    CollinearBlock {
+                        block_id: 1,
+                        col_start: 2,
+                        col_len: 2,
+                        scale: ColumnScale::CladeLocalFine,
+                        owner_node_id: 3,
+                        fine_posteriors: vec![0.9, 0.9],
+                        bubble_posteriors: vec![0.0, 0.0],
+                        coding_posteriors: vec![0.0, 0.0],
+                        segments: vec![
+                            BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 2, end_pos: 4 },
+                        ],
+                    },
+                ],
+                horizon_bubbles: Vec::new(),
+                frameshifts_repaired: Vec::new(),
+            }],
+        };
+
+        let base = make_base();
+        assert!(validate_archive(&base).is_ok(), "Baseline archive should validate cleanly: {:?}", validate_archive(&base));
+
+        // Euler-tour render check: for CladeLocalFine owned by Clade_AB (node 3),
+        // B (in-clade, missing cols 2..4) gets '-', whereas O (outgroup) gets '.'!
+        let mat = render_component_matrix(&base.components[0], &base.seqs, base.mode, true);
+        assert_eq!(mat[0], ("A".to_string(), "ACGT".to_string()));
+        assert_eq!(mat[1], ("B".to_string(), "AC--".to_string()));
+        assert_eq!(mat[2], ("O".to_string(), "....".to_string()));
+
+        // 3. NaN branch length / posterior rejected
+        let mut bad_nan = make_base();
+        bad_nan.components[0].tree_nodes[3].len_left = f64::NAN;
+        assert!(validate_archive(&bad_nan).is_err(), "NaN branch length must fail validation");
+
+        let mut bad_nan_p = make_base();
+        bad_nan_p.components[0].blocks[0].fine_posteriors[0] = f64::NAN;
+        assert!(validate_archive(&bad_nan_p).is_err(), "NaN fine_posterior must fail validation");
+
+        // 4. Non-contiguous / overlapping col_start rejected
+        let mut bad_col = make_base();
+        bad_col.components[0].blocks[1].col_start = 1;
+        assert!(validate_archive(&bad_col).is_err(), "Overlapping col_start must fail validation");
+
+        // 5. Duplicate segment local_seq_idx in same block rejected
+        let mut bad_dup = make_base();
+        bad_dup.components[0].blocks[0].segments.push(BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 0, end_pos: 2 });
+        assert!(validate_archive(&bad_dup).is_err(), "Duplicate segment local_seq_idx must fail validation");
+    }
+
+    #[test]
+    fn test_eval_ref_rejects_duplicate_names_and_handles_protein_stop_star() {
+        // 1. Duplicate sequence names in reference or inferred must return None
+        let ref_dup = vec![
+            ("X".to_string(), b"AC-GT".to_vec()),
+            ("X".to_string(), b"AC-GT".to_vec()),
+        ];
+        let inf_dup = vec![
+            ("X".to_string(), "AC-GT".to_string()),
+            ("X".to_string(), "AC-GT".to_string()),
+        ];
+        assert!(
+            crate::evaluate_against_reference_msa(&ref_dup, &inf_dup, SeqMode::Dna, &[]).is_none(),
+            "Duplicate sequence names must be rejected by evaluate_against_reference_msa"
+        );
+
+        // 2. Protein reference with '*' stop character must stay coordinate-synchronized
+        let ref_prot = vec![
+            ("P1".to_string(), b"MKV*L-WA".to_vec()),
+            ("P2".to_string(), b"MKV-LAWA".to_vec()),
+        ];
+        let inf_prot = vec![
+            ("P1".to_string(), "MKVL-WA".to_string()),
+            ("P2".to_string(), "MKVLAWA".to_string()),
+        ];
+        let scores = crate::evaluate_against_reference_msa(&ref_prot, &inf_prot, SeqMode::Protein, &[]);
+        assert!(scores.is_some(), "Protein ref with '*' should evaluate cleanly");
+        let (prec, rec, f1, tc) = scores.unwrap();
+        assert!(
+            (prec - 1.0).abs() < 1e-9
+                && (rec - 1.0).abs() < 1e-9
+                && (f1 - 1.0).abs() < 1e-9
+                && (tc - 1.0).abs() < 1e-9,
+            "Expected perfect prec=rec=f1=tc=1.0 after filtering '*', got ({prec}, {rec}, {f1}, {tc})"
+        );
+    }
+
+    #[test]
+    fn test_hybrid_populates_segments_and_multicomp_fixed_tree_errors() {
+        // 1. Hybrid pairwise analysis populates res.segments (non-empty on homologous pair)
+        let gc = GeneticCode::standard();
+        let raw_x = RawSeq {
+            id: "H1".into(),
+            raw_bytes: b"ATGAAAGCGCTGGCCGGTTTTACCGATGAACAGTACCTGAAAGCCATGGACGAA".to_vec(),
+        };
+        let raw_y = RawSeq {
+            id: "H2".into(),
+            raw_bytes: b"ATGAAAGCCCTGGCTGGATTCACCGACGAGCAATACCTGAAGGCTATGGACGAG".to_vec(),
+        };
+        let enc_x = EncodedSeq::from_raw(&raw_x, SeqMode::Hybrid, &gc);
+        let enc_y = EncodedSeq::from_raw(&raw_y, SeqMode::Hybrid, &gc);
+        let px = crate::transducer::PreparedSeq::new(enc_x, &gc);
+        let py = crate::transducer::PreparedSeq::new(enc_y, &gc);
+        let (res, _) = crate::hybrid::evaluate_hybrid_pair_homology_prepared(
+            &px, &py, &gc, true, Vec::new(), 0.0,
+        );
+        assert!(
+            !res.segments.is_empty(),
+            "Hybrid posterior population must produce multiscale segments"
+        );
+
+        // 2. reconstruct_ancestors with fixed --tree on multi-component archive without --component returns Err
+        let fasta = ">A1\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQT\n\
+                     >A2\nMKVLWAALLVTFLAGCQAKVEQAVETEPEPELRQQTEWQSGQRWELALGRFWDYLRWVQS\n\
+                     >B1\nMNVYPKDFHGRTLICSQWENMPYKFQHDGLIRTSVWCEPMNYAKFDHGRTLCSQWEPYKF\n\
+                     >B2\nMNVYPKDFHGRTLICSQWENMPYKFQHDGLIRTSVWCEPMNYAKFDHGRTLCSQWEPYKW\n";
+        let (seqs, _) = parse_sequences_str(fasta);
+        let ledger = analyze_unaligned_cohort(&seqs, Some(SeqMode::Protein));
+        assert!(ledger.components.len() >= 2, "Expected 2 disjoint protein components");
+        let arch = crate::storage::HierarchicalArchive::from_ledger(&ledger);
+        let err = crate::ancestors::reconstruct_ancestors(
+            &arch,
+            &crate::ancestors::AncestorsOptions {
+                component_id: None,
+                fixed_tree_newick: Some("(A1:0.1,A2:0.1);".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            err.is_err(),
+            "reconstruct_ancestors must reject --tree without --component on a multi-component archive"
+        );
+    }
+
+    #[test]
+    fn test_utf8_first_header_no_panic_and_phase_clip_frame0_preserved() {
+        // 1. Non-ASCII UTF-8 bytes crossing byte index 6 in the first header must never panic
+        let utf8_fa = ">样本1\nACGTACGTACGT\n>Homo–sapiens\nACGTACGTACGA\n";
+        let (seqs, _) = parse_sequences_str(utf8_fa);
+        assert_eq!(seqs.len(), 2);
+        assert_eq!(seqs[0].id, "样本1");
+        assert_eq!(seqs[1].id, "Homo–sapiens");
+
+        // 2. Stop-free frame-0 coding sequences with a partial 3' codon (len % 3 == 1) must NOT be shifted
+        // into phase 1 or 2 by the phase_clip fallback even when phase 1/2 also has zero stops.
+        // Repeat "ATGGCC" (Met-Ala in frame 0; TGG-CCA = Trp-Pro in frame 1; GGC-CAT = Gly-His in frame 2 — all stop-free!)
+        let mut s = "ATGGCC".repeat(15);
+        s.push('A'); // 91 nt -> len % 3 == 1, frame 0 is completely stop-free!
+        let fa = format!(">F0_A\n{s}\n>F0_B\n{s}\n>F0_C\n{s}\n");
+        let (cseqs, _) = parse_sequences_str(&fa);
+        let ledger = analyze_unaligned_cohort(&cseqs, Some(SeqMode::Codon));
+        assert_eq!(ledger.components.len(), 1);
+        let comp = &ledger.components[0];
+        assert!(
+            comp.frameshifts_repaired
+                .iter()
+                .all(|ev| ev.edit_kind != "phase_clip"),
+            "Stop-free frame-0 sequences with trailing 3' base must not be phase-clipped: {:?}",
+            comp.frameshifts_repaired
+        );
+        for (_, unaln) in &comp.unaligned_seqs {
+            assert!(
+                unaln.starts_with("ATGGCC"),
+                "Expected frame-0 ATGGCC preserved, got {}",
+                &unaln[..6.min(unaln.len())]
+            );
+        }
+    }
+
+    #[test]
+    fn test_hnex_realign_preserves_table2_gcode_and_orig_input_seq() {
+        // Build a Table 2 (Vertebrate Mitochondrial: TGA=Trp, ATA=Met) cohort, serialize to .hnex,
+        // and verify both Stage-0 inspection and re-alignment with gcode="auto" preserve Table 2.
+        let fasta = ">M1\nATGTGAGCAATAATGGCTTTTAAATGAGCAATAATGGCTTTTAAATGAGCAATAATGGCT\n\
+                     >M2\nATGTGAGCAATAATGGCTTTCAAGTGAGCAATAATGGCTTTCAAGTGAGCAATAATGGCT\n";
+        let (_, mut arch) =
+            crate::align_cohort_with_archive_opts_gcode(fasta, "codon", false, false, "2").unwrap();
+        assert_eq!(arch.genetic_code_id, 2);
+        // Simulate an archive where orig_input_seq differs from post-repair raw_seq
+        let custom_orig = format!("G{}", arch.seqs[0].raw_seq);
+        arch.seqs[0].orig_input_seq = Some(custom_orig.clone());
+        let hnex = crate::storage::write_hnex_str(&arch);
+
+        let s0_json = crate::inspect_stage0_json_with_gcode(&hnex, "auto", false, "auto").unwrap();
+        let s0_v: serde_json::Value = serde_json::from_str(&s0_json).unwrap();
+        assert_eq!(
+            s0_v["genetic_code_id"], 2,
+            "Stage-0 on Table 2 .hnex under gcode=auto must preserve Table 2"
+        );
+        // First taxon raw_nt_or_aa_len should reflect orig_input_seq (len + 1), not post-repair raw_seq
+        assert_eq!(
+            s0_v["taxa"][0]["raw_nt_or_aa_len"].as_u64().unwrap() as usize,
+            custom_orig.len(),
+            "Stage-0 on .hnex must read orig_input_seq when present"
+        );
+        let (_, arch2) =
+            crate::align_cohort_with_archive_opts_gcode(&hnex, "auto", false, false, "auto")
+                .unwrap();
+        assert_eq!(
+            arch2.genetic_code_id, 2,
+            "Re-aligning Table 2 .hnex under gcode=auto must preserve Table 2"
+        );
+    }
+
+    #[test]
+    fn test_storage_round6_validation_and_no_opt_bl_zero_branch_floor() {
+        use crate::storage::{
+            ArchComponent, ArchSeq, BlockSegment, CollinearBlock, HierarchicalArchive,
+            validate_archive,
+        };
+        use crate::multiseq::{ColumnScale, TreeNodeRecord};
+
+        let make_valid = || HierarchicalArchive {
+            format_version: 1,
+            mode: SeqMode::Dna,
+            mito_tga_trp: false,
+            genetic_code_id: 1,
+            raw_null_cohort_nats: 0.0,
+            provenance_cohort_nats: 0.0,
+            net_cohort_gain_nats: 0.0,
+            seqs: vec![
+                ArchSeq { seq_id: 0, name: "A".into(), comp_id: 0, local_seq_idx: 0, orig_offset: 0, seq_len: 4, raw_seq: "ACGT".into(), orig_input_seq: None },
+                ArchSeq { seq_id: 1, name: "B".into(), comp_id: 0, local_seq_idx: 1, orig_offset: 0, seq_len: 4, raw_seq: "ACGA".into(), orig_input_seq: None },
+            ],
+            components: vec![ArchComponent {
+                comp_id: 0,
+                seq_ids: vec![0, 1],
+                root_node_id: 2,
+                mean_core_posterior: 1.0,
+                newick_tree: "(A:0.0,B:0.0)Root;".into(),
+                tree_nodes: vec![
+                    TreeNodeRecord { node_id: 0, is_leaf: true, label: "A".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(0) },
+                    TreeNodeRecord { node_id: 1, is_leaf: true, label: "B".into(), left_node_id: None, right_node_id: None, len_left: 0.0, len_right: 0.0, local_seq_idx: Some(1) },
+                    TreeNodeRecord { node_id: 2, is_leaf: false, label: "Root".into(), left_node_id: Some(0), right_node_id: Some(1), len_left: 0.0, len_right: 0.0, local_seq_idx: None },
+                ],
+                num_columns: 4,
+                num_global_fine_cols: 4,
+                num_clade_local_cols: 0,
+                num_lineage_private_cols: 0,
+                blocks: vec![CollinearBlock {
+                    block_id: 0,
+                    col_start: 0,
+                    col_len: 4,
+                    scale: ColumnScale::GlobalFine,
+                    owner_node_id: 2,
+                    fine_posteriors: vec![1.0; 4],
+                    bubble_posteriors: vec![0.0; 4],
+                    coding_posteriors: Vec::new(),
+                    segments: vec![
+                        BlockSegment { local_seq_idx: 0, seq_id: 0, start_pos: 0, end_pos: 4 },
+                        BlockSegment { local_seq_idx: 1, seq_id: 1, start_pos: 0, end_pos: 4 },
+                    ],
+                }],
+                horizon_bubbles: Vec::new(),
+                frameshifts_repaired: Vec::new(),
+            }],
+        };
+
+        let base = make_valid();
+        assert!(validate_archive(&base).is_ok());
+
+        // 1. Internal node with local_seq_idx: Some(_) must be rejected
+        let mut bad_int = make_valid();
+        bad_int.components[0].tree_nodes[2].local_seq_idx = Some(99);
+        assert!(validate_archive(&bad_int).is_err());
+
+        // 2. Inflated num_global_fine_cols must be rejected
+        let mut bad_gf = make_valid();
+        bad_gf.components[0].num_global_fine_cols = 999_999;
+        assert!(validate_archive(&bad_gf).is_err());
+
+        // 3. seq_len exceeding raw_seq len must be rejected
+        let mut bad_slen = make_valid();
+        bad_slen.seqs[0].seq_len = 50;
+        assert!(validate_archive(&bad_slen).is_err());
+
+        // 4. Empty-segment block with col_len > 0 must be rejected
+        let mut bad_empty = make_valid();
+        bad_empty.components[0].blocks[0].segments.clear();
+        assert!(validate_archive(&bad_empty).is_err());
+
+        // 5. --no-opt-bl on differing leaves (T vs A at col 3) with 0.0 branches must NOT hit -1e9 sentinel
+        let reps = crate::ancestors::reconstruct_ancestors(
+            &base,
+            &crate::ancestors::AncestorsOptions {
+                fixed_tree_newick: None,
+                component_id: None,
+                optimize_branch_lengths: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            reps[0].log_likelihood.is_finite() && reps[0].log_likelihood > -1000.0,
+            "Expected finite non-sentinel lnL under --no-opt-bl with 0.0 branches, got {}",
+            reps[0].log_likelihood
+        );
+
+        // 6. clear_global_caches must run cleanly without panicking
+        crate::clear_global_caches();
     }
 }

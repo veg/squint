@@ -34,6 +34,10 @@ pub struct FrameshiftEvent {
     pub nt_pos: usize,
     pub phase_shift: u8,
     pub mdl_gain_nats: f64,
+    #[serde(default)]
+    pub edit_kind: String,
+    #[serde(default)]
+    pub orig_bases: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,18 +192,20 @@ pub fn candidate_regimes(mode: SeqMode) -> Vec<TransducerRegime> {
                 .collect()
         }
         SeqMode::Codon => {
+            // Ordered monotonically by (t_primary, t_syn) so g +/- 1 neighbor refinement
+            // visits adjacent divergence regimes.
             let pairs = [
                 (0.002, 0.006),
                 (0.008, 0.030),
                 (0.025, 0.100),
-                (0.060, 0.250),
                 (0.060, 0.060),
-                (0.140, 0.600),
+                (0.060, 0.250),
                 (0.140, 0.180),
-                (0.300, 1.300),
+                (0.140, 0.600),
                 (0.300, 0.400),
-                (0.600, 2.800),
+                (0.300, 1.300),
                 (0.600, 0.900),
+                (0.600, 2.800),
                 (1.150, 5.000),
                 (1.900, 7.500),
             ];
@@ -2425,6 +2431,9 @@ pub fn compute_ln_path_partition(
     let ans = computed[ly];
     {
         let mut guard = cache.write().unwrap();
+        if guard.len() >= 16 {
+            guard.clear();
+        }
         let replace = guard.get(&key).is_none_or(|v| v.len() <= ly);
         if replace {
             // Bound per-shard memory (~4 MiB = 524,288 f64s per shard, ~256 MiB across all 64 shards)
@@ -2443,6 +2452,19 @@ pub fn compute_ln_path_partition(
         }
     }
     ans
+}
+
+/// Clear cached transducer path-partition vectors and reset the cohort length hint
+/// (important for long-lived WASM workers switching from large to small cohorts).
+pub fn clear_transducer_path_cache() {
+    COHORT_MAX_LY_HINT.store(0, Ordering::Relaxed);
+    if let Some(shards) = PATH_PART_SHARDS.get() {
+        for shard in shards {
+            if let Ok(mut guard) = shard.write() {
+                guard.clear();
+            }
+        }
+    }
 }
 
 /// Record the cohort maximum sequence length hint and prewarm path partitions in parallel for long cohorts.
@@ -2544,7 +2566,7 @@ impl GlobalRegimeTables {
     }
 }
 
-static REGIME_TABLES_CACHE: OnceLock<RwLock<HashMap<(u8, bool), Arc<GlobalRegimeTables>>>> =
+static REGIME_TABLES_CACHE: OnceLock<RwLock<HashMap<(u8, u8), Arc<GlobalRegimeTables>>>> =
     OnceLock::new();
 
 pub fn get_global_regime_tables(mode: SeqMode, gc: &GeneticCode) -> Arc<GlobalRegimeTables> {
@@ -2555,7 +2577,7 @@ pub fn get_global_regime_tables(mode: SeqMode, gc: &GeneticCode) -> Arc<GlobalRe
             SeqMode::Dna => 2u8,
             SeqMode::Hybrid => 3u8,
         },
-        gc.mito_tga_trp,
+        gc.table_id,
     );
     let cache = REGIME_TABLES_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     {
@@ -2609,8 +2631,8 @@ pub struct PreparedSeq {
     pub aa_proj: Vec<u8>,
     /// Sorted by `(key, pos)`: `(seed_key, start_pos, span, weight)`.
     pub seeds: Vec<(u32, u32, u8, f32)>,
-    local_coarse_locks: Vec<OnceLock<Vec<f64>>>,
-    inv_z_q0_locks: Vec<OnceLock<Vec<f64>>>,
+    pub(crate) local_coarse_locks: Vec<OnceLock<Vec<f64>>>,
+    pub(crate) inv_z_q0_locks: Vec<OnceLock<Vec<f64>>>,
 }
 
 #[inline]
@@ -2832,7 +2854,11 @@ impl PreparedSeq {
         let qy = quantize_repeats(&prof.site_repeat_weight);
         let aa_proj = seq.sym_proj.clone();
         let seeds = extract_filtered_seeds(&seq, &aa_proj, &prof, gc);
-        let n_reg = candidate_regimes(seq.mode).len();
+        let n_reg = if seq.mode == SeqMode::Hybrid {
+            crate::hybrid::candidate_hybrid_regimes().len()
+        } else {
+            candidate_regimes(seq.mode).len()
+        };
         let mut local_coarse_locks = Vec::with_capacity(n_reg);
         let mut inv_z_q0_locks = Vec::with_capacity(n_reg);
         for _ in 0..n_reg {
@@ -3408,6 +3434,18 @@ pub fn build_anchor_corridor(
         for i in ilast..=lx {
             mark_row(i, lo_last, ly);
         }
+    } else if mode == SeqMode::Hybrid {
+        // Symmetric piecewise-linear ray from (ilast, jlast) -> (lx, ly) for Hybrid C-flank
+        let w_flank = (W + 320) as isize;
+        let di = (lx - ilast).max(1);
+        let dj = ly - jlast;
+        for i in ilast..=lx {
+            let center = (jlast + ((i - ilast) * dj) / di) as isize;
+            let lo = (center - w_flank).max(0) as usize;
+            let hi = (center + w_flank).clamp(0, ly as isize) as usize;
+            mark_row(i, lo, hi);
+        }
+        mark_row(lx, ly.saturating_sub(W + 320), ly);
     } else {
         let diag_last = (jlast as isize) - (ilast as isize);
         let w_flank = (W + 64) as isize;
@@ -3571,26 +3609,36 @@ struct FbWorkspace {
 }
 
 impl FbWorkspace {
+    /// Release oversized corridor buffers above a 16 MiB high-water cap so a single wide
+    /// long-genome pair does not pin tens/hundreds of MiB per Rayon worker thread indefinitely.
     #[inline]
     fn release_oversized_buffers(&mut self) {
-        // Prevent worker threads from permanently pinning large DP tables (> ~10 MiB per matrix)
-        const MAX_RETAINED_F64: usize = 1_310_720;
-        const MAX_RETAINED_BLK: usize = 65_536;
-        if self.fwd.capacity() > MAX_RETAINED_F64 {
+        const MAX_F64_CAP: usize = 2 * 1024 * 1024; // 16 MiB across fwd+bwd+emit
+        let tot_f64 = self
+            .fwd
+            .capacity()
+            .saturating_add(self.bwd.capacity())
+            .saturating_add(self.emit_hom.capacity())
+            .saturating_add(self.emit_coarse.capacity());
+        if tot_f64 > MAX_F64_CAP {
             self.fwd = Vec::new();
-        }
-        if self.bwd.capacity() > MAX_RETAINED_F64 {
-            self.bwd = Vec::new();
-        }
-        if self.fwd_blk_exp.capacity() > MAX_RETAINED_BLK {
             self.fwd_blk_exp = Vec::new();
-        }
-        if self.bwd_blk_exp.capacity() > MAX_RETAINED_BLK {
+            self.bwd = Vec::new();
             self.bwd_blk_exp = Vec::new();
+            self.emit_hom = Vec::new();
+            self.emit_coarse = Vec::new();
         }
     }
 }
 
+struct FbWsGuard<'a>(std::cell::RefMut<'a, FbWorkspace>);
+
+impl Drop for FbWsGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.release_oversized_buffers();
+    }
+}
 thread_local! {
     static FB_WS: RefCell<FbWorkspace> = RefCell::new(FbWorkspace::default());
 }
@@ -3824,7 +3872,8 @@ fn run_forward_backward_regime_corridor_cached(
     }
 
     FB_WS.with(|ws_cell| {
-        let ws = &mut *ws_cell.borrow_mut();
+        let mut ws_guard = FbWsGuard(ws_cell.borrow_mut());
+        let ws = &mut *ws_guard.0;
 
         ws.ln_coarse_x.resize(k_alpha, 0.0);
         ws.r_eff_buf.resize(k_alpha, 0.0);
@@ -4685,29 +4734,47 @@ pub fn attempt_frameshift_repair_with_margin(
         }
     }
     let ov9 = shared9 as f64 / (r9.len().min(t9.len()).max(1) as f64);
-    let (t_aa, t_syn) = if ov9 >= 0.40 {
-        (0.04, 0.12)
+    let (tier, t_aa, t_syn) = if ov9 >= 0.40 {
+        (0u8, 0.04, 0.12)
     } else if ov9 >= 0.15 {
-        (0.10, 0.32)
+        (1u8, 0.10, 0.32)
     } else {
-        (0.25, 0.80)
+        (2u8, 0.25, 0.80)
     };
 
     let n_sense = gc.num_sense;
     let full_sense_mask: u64 = (1u64 << n_sense) - 1;
-    let bg_pi = default_background_pi(SeqMode::Codon, gc);
-    let p_mat = build_telescoping_codon_matrix(t_aa, t_syn, &bg_pi, gc);
-    let mut log_odds = vec![0.0f64; n_sense * n_sense];
-    for c1 in 0..n_sense {
-        for c2 in 0..n_sense {
-            log_odds[c1 * n_sense + c2] = (p_mat[c1 * n_sense + c2] / bg_pi[c2]).ln();
+    // Cache the 3 divergence-tier 61x61 log-odds matrices per genetic code via OnceLock
+    // instead of rebuilding Sinkhorn-Knopp codon matrices on every frameshift attempt.
+    static FS_LOG_ODDS_CACHE: OnceLock<RwLock<HashMap<(u8, u8), Arc<Vec<f64>>>>> = OnceLock::new();
+    let lo_cache = FS_LOG_ODDS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let log_odds: Arc<Vec<f64>> = {
+        let key = (gc.table_id, tier);
+        let cached = { lo_cache.read().unwrap().get(&key).cloned() };
+        if let Some(hit) = cached {
+            hit
+        } else {
+            let bg_pi = default_background_pi(SeqMode::Codon, gc);
+            let p_mat = build_telescoping_codon_matrix(t_aa, t_syn, &bg_pi, gc);
+            let mut lo = vec![0.0f64; n_sense * n_sense];
+            for c1 in 0..n_sense {
+                for c2 in 0..n_sense {
+                    lo[c1 * n_sense + c2] = (p_mat[c1 * n_sense + c2] / bg_pi[c2]).ln();
+                }
+            }
+            let arc = Arc::new(lo);
+            lo_cache.write().unwrap().insert(key, Arc::clone(&arc));
+            arc
         }
-    }
+    };
 
     let gap_pen = -4.2f64;
     let overhang_pen = -0.25f64;
-    let fs_cost_nats = (l_nt as f64).ln() + 4.0f64.ln() + 6.0;
-    let fs_single_pen = -fs_cost_nats;
+    let ln4 = 4.0f64.ln();
+    let fs_cost_nats = (l_nt as f64).ln() + ln4 + 6.0;
+    // Match `exact_fs_penalty` base-identity bits: shift * ln(4) for 1-nt and 2-nt single shifts
+    let fs_single_pen_1 = -(fs_cost_nats + ln4);
+    let fs_single_pen_2 = -(fs_cost_nats + 2.0 * ln4);
     let allow_paired_excursions = ov9 >= 0.10;
     let exc_open_pen = if allow_paired_excursions {
         -((l_nt as f64).ln() + std::f64::consts::LN_2 + 4.5)
@@ -4718,7 +4785,6 @@ pub fn attempt_frameshift_repair_with_margin(
     let exc_step_pen = -0.30f64;
     let term_clip_pen = -3.0f64.ln();
     let stop_pen = -11.0f64;
-    let ln4 = 4.0f64.ln();
 
     let mut tar_smask = vec![0u64; l_nt + 1];
     for u in 3..=l_nt {
@@ -4774,14 +4840,17 @@ pub fn attempt_frameshift_repair_with_margin(
         sum / ((rc * tc) as f64)
     };
 
-    let m2_score = |rmask: u64, u: usize| -> f64 {
+    let m2_score = |rmask: u64, u: usize| -> (f64, u8) {
         let ma = masks[u - 2];
         let mb = masks[u - 1];
         if rmask == full_sense_mask || (ma == 0xF && mb == 0xF) {
-            return -1.0;
+            return (-1.0, 2);
         }
         let mut best = stop_pen;
-        for (c0, c1, c2) in [(ma, mb, 0xF), (ma, 0xF, mb), (0xF, ma, mb)] {
+        let mut best_gap = 2u8;
+        // gap_pos: 0 => (N, ma, mb), 1 => (ma, N, mb), 2 => (ma, mb, N)
+        let layouts = [(2u8, ma, mb, 0xF), (1u8, ma, 0xF, mb), (0u8, 0xF, ma, mb)];
+        for (gpos, c0, c1, c2) in layouts {
             let sm = gc.resolve_masks_to_sense_mask(c0, c1, c2);
             let sc = if sm == 0 {
                 stop_pen
@@ -4802,9 +4871,10 @@ pub fn attempt_frameshift_repair_with_margin(
             };
             if sc > best {
                 best = sc;
+                best_gap = gpos;
             }
         }
-        best - 0.8
+        (best - 0.8, best_gap)
     };
 
     let m4_score = |rmask: u64, u: usize| -> (f64, u8) {
@@ -4814,7 +4884,13 @@ pub fn attempt_frameshift_repair_with_margin(
         let (m0, m1, m2, m3) = (masks[u - 4], masks[u - 3], masks[u - 2], masks[u - 1]);
         let mut best = f64::NEG_INFINITY;
         let mut best_k = 0u8;
-        let triples = [(0u8, m1, m2, m3), (1u8, m0, m2, m3), (2u8, m0, m1, m3)];
+        // Test all 4 possible single-base excision positions within the 4-nt split codon
+        let triples = [
+            (0u8, m1, m2, m3),
+            (1u8, m0, m2, m3),
+            (2u8, m0, m1, m3),
+            (3u8, m0, m1, m2),
+        ];
         for (k_skip, a, b, c) in triples {
             let sm = gc.resolve_masks_to_sense_mask(a, b, c);
             let sc = score_smasks(rmask, sm);
@@ -4828,10 +4904,27 @@ pub fn attempt_frameshift_repair_with_margin(
 
     let w = l_nt + 1;
     let row_stride = w * 3;
+    const MAX_FS_BT_BYTES: usize = 128 * 1024 * 1024;
+    let bt_len = (lx + 1).saturating_mul(row_stride);
+    if bt_len == 0 || bt_len > MAX_FS_BT_BYTES {
+        #[cfg(not(target_arch = "wasm32"))]
+        if bt_len > MAX_FS_BT_BYTES {
+            eprintln!(
+                "  [Warning] Skipping dense frameshift DP for '{}' (ref={} codons, target={} nt; traceback {:.1} MiB > 128 MiB cap).",
+                seq_target.id,
+                lx,
+                l_nt,
+                bt_len as f64 / (1024.0 * 1024.0)
+            );
+        }
+        return None;
+    }
     let mut dp_prev = vec![NEG_INF; row_stride];
     let mut dp_cur = vec![NEG_INF; row_stride];
-    // bt packing: (prev_state << 5) | action (actions: 1=Match3, 2=DelRef, 3=InsTar3, 4=Skip1, 5=Skip2, 6=DelCod2, 7..=9=InsCod4(k_skip=action-7))
-    let mut bt = vec![0u8; (lx + 1) * row_stride];
+    // bt packing: (prev_state << 5) | action
+    // actions: 1=Match3, 2=DelRef, 3=InsTar3, 4=Skip1, 5=Skip2,
+    //          7..=10=InsCod4(k_skip=action-7), 11..=13=DelCod2(gap_pos=action-11)
+    let mut bt = vec![0u8; bt_len];
 
     dp_prev[0] = 0.0;
     for u in 1..=l_nt {
@@ -4842,7 +4935,7 @@ pub fn attempt_frameshift_repair_with_margin(
                 bt[u * 3] = 3;
             }
         }
-        let p_step = if u <= 2 { term_clip_pen } else { fs_single_pen };
+        let p_step = if u <= 2 { term_clip_pen } else { fs_single_pen_1 };
         if dp_prev[(u - 1) * 3] + p_step > dp_prev[u * 3] {
             dp_prev[u * 3] = dp_prev[(u - 1) * 3] + p_step;
             bt[u * 3] = 4;
@@ -4864,17 +4957,22 @@ pub fn attempt_frameshift_repair_with_margin(
             } else {
                 gap_pen
             };
-            let is_term_1 = (u <= 2) || (i == lx && u >= l_nt - 1);
-            let is_term_2 = (u == 2) || (i == lx && u == l_nt);
+            // Match exact terminal/interior boundary used in `exact_fs_penalty` below:
+            // 5' overhang covers bases 0..2 (`nt_pos + shift <= 2`), 3' overhang covers last 2 bases (`nt_pos >= l_nt - 2`).
+            let is_term_1 = (u <= 2) || (u >= l_nt.saturating_sub(1));
+            let is_term_2 = (u == 2) || (u == l_nt);
+            // Interior guards for DelCod2 / InsCod4 excursion transitions matching interior_fs bounds
+            let is_interior_dc2 = u >= 4 && u + 3 < l_nt;
+            let is_interior_ic4 = u >= 6 && u + 3 < l_nt;
             let m3_sc = if u >= 3 {
                 score_smasks(rmask, tar_smask[u])
             } else {
                 NEG_INF
             };
-            let sc2 = if u >= 2 {
+            let (sc2, gap_pos2) = if u >= 2 {
                 m2_score(rmask, u)
             } else {
-                NEG_INF
+                (NEG_INF, 2)
             };
             let (sc4, k_skip4) = if u >= 4 {
                 m4_score(rmask, u)
@@ -4886,7 +4984,8 @@ pub fn attempt_frameshift_repair_with_margin(
             let mut best0 = dp_prev[u * 3] + del_pen;
             let mut code0 = 2u8;
 
-            let cand_s1 = dp_cur[(u - 1) * 3] + if is_term_1 { term_clip_pen } else { fs_single_pen };
+            let cand_s1 =
+                dp_cur[(u - 1) * 3] + if is_term_1 { term_clip_pen } else { fs_single_pen_1 };
             if cand_s1 > best0 {
                 best0 = cand_s1;
                 code0 = 4;
@@ -4900,7 +4999,7 @@ pub fn attempt_frameshift_repair_with_margin(
             }
             if u >= 2 {
                 let cand_s2 =
-                    dp_cur[(u - 2) * 3] + if is_term_2 { term_clip_pen } else { fs_single_pen };
+                    dp_cur[(u - 2) * 3] + if is_term_2 { term_clip_pen } else { fs_single_pen_2 };
                 if cand_s2 > best0 {
                     best0 = cand_s2;
                     code0 = 5;
@@ -4912,15 +5011,17 @@ pub fn attempt_frameshift_repair_with_margin(
                         code0 = (1 << 5) | 5;
                     }
                 }
-                let cand_dc2_single = dp_prev[(u - 2) * 3] + sc2 + fs_single_pen;
-                if cand_dc2_single > best0 {
-                    best0 = cand_dc2_single;
-                    code0 = 6;
-                }
-                let cand_close_p1_dc2 = dp_prev[(u - 2) * 3 + 1] + sc2 + exc_close_pen;
-                if cand_close_p1_dc2 > best0 {
-                    best0 = cand_close_p1_dc2;
-                    code0 = (1 << 5) | 6;
+                if is_interior_dc2 {
+                    let cand_dc2_single = dp_prev[(u - 2) * 3] + sc2 + fs_single_pen_1;
+                    if cand_dc2_single > best0 {
+                        best0 = cand_dc2_single;
+                        code0 = 11 + gap_pos2;
+                    }
+                    let cand_close_p1_dc2 = dp_prev[(u - 2) * 3 + 1] + sc2 + exc_close_pen;
+                    if cand_close_p1_dc2 > best0 {
+                        best0 = cand_close_p1_dc2;
+                        code0 = (1 << 5) | (11 + gap_pos2);
+                    }
                 }
             }
             if u >= 3 {
@@ -4936,8 +5037,8 @@ pub fn attempt_frameshift_repair_with_margin(
                     code0 = 3;
                 }
             }
-            if u >= 4 {
-                let cand_ic4_single = dp_prev[(u - 4) * 3] + sc4 + fs_single_pen;
+            if u >= 4 && is_interior_ic4 {
+                let cand_ic4_single = dp_prev[(u - 4) * 3] + sc4 + fs_single_pen_1;
                 if cand_ic4_single > best0 {
                     best0 = cand_ic4_single;
                     code0 = 7 + k_skip4;
@@ -4952,7 +5053,7 @@ pub fn attempt_frameshift_repair_with_margin(
             // State 1: S_EXC_P1 (+1 nt excursion)
             let mut best1 = NEG_INF;
             let mut code1 = 0u8;
-            if u >= 3 && dp_prev[(u - 3) * 3 + 1] > NEG_INF * 0.5 {
+            if u >= 3 && dp_prev[(u - 3) * 3 + 1].is_finite() {
                 let cand_ext = dp_prev[(u - 3) * 3 + 1] + m3_sc + exc_step_pen;
                 if cand_ext > best1 {
                     best1 = cand_ext;
@@ -4966,7 +5067,7 @@ pub fn attempt_frameshift_repair_with_margin(
                     code1 = 4;
                 }
             }
-            if u >= 4 {
+            if u >= 4 && is_interior_ic4 {
                 let cand_open_ic4 = dp_prev[(u - 4) * 3] + sc4 + exc_open_pen;
                 if cand_open_ic4 > best1 {
                     best1 = cand_open_ic4;
@@ -4977,7 +5078,7 @@ pub fn attempt_frameshift_repair_with_margin(
             // State 2: S_EXC_M1 (-1 nt excursion)
             let mut best2 = NEG_INF;
             let mut code2 = 0u8;
-            if u >= 3 && dp_prev[(u - 3) * 3 + 2] > NEG_INF * 0.5 {
+            if u >= 3 && dp_prev[(u - 3) * 3 + 2].is_finite() {
                 let cand_ext = dp_prev[(u - 3) * 3 + 2] + m3_sc + exc_step_pen;
                 if cand_ext > best2 {
                     best2 = cand_ext;
@@ -4992,10 +5093,12 @@ pub fn attempt_frameshift_repair_with_margin(
                         code2 = 5;
                     }
                 }
-                let cand_open_dc2 = dp_prev[(u - 2) * 3] + sc2 + exc_open_pen;
-                if cand_open_dc2 > best2 {
-                    best2 = cand_open_dc2;
-                    code2 = 6;
+                if is_interior_dc2 {
+                    let cand_open_dc2 = dp_prev[(u - 2) * 3] + sc2 + exc_open_pen;
+                    if cand_open_dc2 > best2 {
+                        best2 = cand_open_dc2;
+                        code2 = 11 + gap_pos2;
+                    }
                 }
             }
 
@@ -5034,43 +5137,69 @@ pub fn attempt_frameshift_repair_with_margin(
     }
 
     let score_fs = dp_prev[l_nt * 3];
-    let score_inframe = if u_inframe == l_nt {
-        dp0_prev[w0 - 1]
-    } else {
-        dp0_prev[w0 - 1] - 2.0
-    };
+    // Use exact in-frame baseline without ad-hoc subtraction so `min_gain_margin` applies uniformly
+    let score_inframe = dp0_prev[w0 - 1];
 
     if score_fs <= score_inframe + min_gain_margin {
         return None;
     }
 
+    let mut wildcarded_internal_stops = 0usize;
+    let push_codon_masks = |cmasks: [u8; 3],
+                            cchars: [u8; 3],
+                            allow_stop_wildcard: bool,
+                            out: &mut Vec<(u8, u64, [u8; 3], [u8; 3])>,
+                            stop_cnt: &mut usize|
+     -> bool {
+        let smask = gc.resolve_masks_to_sense_mask(cmasks[0], cmasks[1], cmasks[2]);
+        if smask == 0 {
+            if !allow_stop_wildcard {
+                return false;
+            }
+            *stop_cnt += 1;
+            out.push((0, full_sense_mask, [0xF, 0xF, 0xF], cchars));
+            return true;
+        }
+        let s = smask.trailing_zeros() as u8;
+        out.push((s, smask, cmasks, cchars));
+        true
+    };
+
     let push_codon_at = |p0: usize,
                          p1: usize,
                          p2: usize,
-                         out: &mut Vec<(u8, u64, [u8; 3], [u8; 3])>|
+                         allow_stop_wildcard: bool,
+                         out: &mut Vec<(u8, u64, [u8; 3], [u8; 3])>,
+                         stop_cnt: &mut usize|
      -> bool {
-        let smask = gc.resolve_masks_to_sense_mask(masks[p0], masks[p1], masks[p2]);
-        if smask == 0 {
-            return false;
-        }
-        let s = smask.trailing_zeros() as u8;
         let cmasks = [masks[p0], masks[p1], masks[p2]];
+        let smask = gc.resolve_masks_to_sense_mask(cmasks[0], cmasks[1], cmasks[2]);
         let cchars = if raw_chars.len() > p2 {
             [raw_chars[p0], raw_chars[p1], raw_chars[p2]]
-        } else {
-            let fallback = gc.codon_to_string(s);
+        } else if smask != 0 {
+            let fallback = gc.codon_to_string(smask.trailing_zeros() as u8);
             let fb = fallback.as_bytes();
             [fb[0], fb[1], fb[2]]
+        } else {
+            [b'N', b'N', b'N']
         };
-        out.push((s, smask, cmasks, cchars));
-        true
+        push_codon_masks(cmasks, cchars, allow_stop_wildcard, out, stop_cnt)
+    };
+
+    let nt_char_at = |pos: usize| -> char {
+        raw_chars
+            .get(pos)
+            .copied()
+            .map(|b| b as char)
+            .unwrap_or('N')
     };
 
     let mut cur_i = lx;
     let mut cur_u = l_nt;
     let mut cur_s = 0usize;
     let mut rev_codons: Vec<(u8, u64, [u8; 3], [u8; 3])> = Vec::new();
-    let mut rev_fs: Vec<(usize, u8, bool)> = Vec::new(); // (nt_pos, shift, is_paired_exc_event)
+    // (nt_pos, shift, is_paired_exc_event, edit_kind, orig_bases)
+    let mut rev_fs: Vec<(usize, u8, bool, &'static str, String)> = Vec::new();
 
     while cur_i > 0 || cur_u > 0 {
         let packed = bt[cur_i * row_stride + cur_u * 3 + cur_s];
@@ -5082,11 +5211,15 @@ pub fn attempt_frameshift_repair_with_margin(
                 if cur_u < 3 {
                     return None;
                 }
-                if !push_codon_at(cur_u - 3, cur_u - 2, cur_u - 1, &mut rev_codons)
-                    && cur_u < l_nt
-                {
-                    return None;
-                }
+                let is_internal = cur_u < l_nt;
+                let _ = push_codon_at(
+                    cur_u - 3,
+                    cur_u - 2,
+                    cur_u - 1,
+                    is_internal,
+                    &mut rev_codons,
+                    &mut wildcarded_internal_stops,
+                );
                 cur_i -= 1;
                 cur_u -= 3;
             }
@@ -5097,30 +5230,34 @@ pub fn attempt_frameshift_repair_with_margin(
                 if cur_u < 3 {
                     return None;
                 }
-                if !push_codon_at(cur_u - 3, cur_u - 2, cur_u - 1, &mut rev_codons)
-                    && cur_u < l_nt
-                {
-                    return None;
-                }
+                let is_internal = cur_u < l_nt;
+                let _ = push_codon_at(
+                    cur_u - 3,
+                    cur_u - 2,
+                    cur_u - 1,
+                    is_internal,
+                    &mut rev_codons,
+                    &mut wildcarded_internal_stops,
+                );
                 cur_u -= 3;
             }
             4 => {
-                rev_fs.push((cur_u - 1, 1, is_paired));
+                let bases = nt_char_at(cur_u - 1).to_string();
+                rev_fs.push((cur_u - 1, 1, is_paired, "skip1", bases));
                 cur_u -= 1;
             }
             5 => {
-                rev_fs.push((cur_u - 2, 2, is_paired));
+                let mut bases = String::with_capacity(2);
+                bases.push(nt_char_at(cur_u - 2));
+                bases.push(nt_char_at(cur_u - 1));
+                rev_fs.push((cur_u - 2, 2, is_paired, "skip2", bases));
                 cur_u -= 2;
             }
-            6 => {
-                rev_fs.push((cur_u - 2, 2, is_paired));
-                cur_i -= 1;
-                cur_u -= 2;
-            }
-            7..=9 => {
+            7..=10 => {
                 let k_skip = (action - 7) as usize;
                 let base_u = cur_u - 4;
-                rev_fs.push((base_u + k_skip, 1, is_paired));
+                let bases = nt_char_at(base_u + k_skip).to_string();
+                rev_fs.push((base_u + k_skip, 1, is_paired, "ins_cod4", bases));
                 let mut surv = [0usize; 3];
                 let mut si = 0usize;
                 for k in 0..4 {
@@ -5129,18 +5266,46 @@ pub fn attempt_frameshift_repair_with_margin(
                         si += 1;
                     }
                 }
-                if !push_codon_at(surv[0], surv[1], surv[2], &mut rev_codons) {
-                    return None;
-                }
+                let _ = push_codon_at(
+                    surv[0],
+                    surv[1],
+                    surv[2],
+                    true,
+                    &mut rev_codons,
+                    &mut wildcarded_internal_stops,
+                );
                 cur_i -= 1;
                 cur_u -= 4;
+            }
+            11..=13 => {
+                // DelCod2: reconstruct the homologous 3-nt codon with an imputed wildcard 'N'
+                // at `gap_pos` instead of silently deleting the homologous residue.
+                let gap_pos = (action - 11) as usize;
+                let base_u = cur_u - 2;
+                let (ma, mb) = (masks[base_u], masks[base_u + 1]);
+                let (ca, cb) = (nt_char_at(base_u) as u8, nt_char_at(base_u + 1) as u8);
+                let (cmasks, cchars, ev_pos) = match gap_pos {
+                    0 => ([0xF, ma, mb], [b'N', ca, cb], base_u),
+                    1 => ([ma, 0xF, mb], [ca, b'N', cb], base_u + 1),
+                    _ => ([ma, mb, 0xF], [ca, cb, b'N'], cur_u),
+                };
+                let _ = push_codon_masks(
+                    cmasks,
+                    cchars,
+                    true,
+                    &mut rev_codons,
+                    &mut wildcarded_internal_stops,
+                );
+                rev_fs.push((ev_pos, 1, is_paired, "del_cod2", String::new()));
+                cur_i -= 1;
+                cur_u -= 2;
             }
             _ => break,
         }
         cur_s = prev_s;
     }
 
-    if rev_fs.is_empty() {
+    if rev_fs.is_empty() || rev_codons.len() < 4 {
         return None;
     }
 
@@ -5148,45 +5313,87 @@ pub fn attempt_frameshift_repair_with_margin(
     rev_fs.reverse();
 
     // Separate terminal 5'/3' partial-codon amplicon phase offsets from genuine interior frameshifts
-    let interior_fs: Vec<(usize, u8, bool)> = rev_fs
-        .iter()
-        .copied()
-        .filter(|&(nt_pos, shift, _)| nt_pos >= 2 && nt_pos + (shift as usize) + 2 < l_nt)
-        .collect();
-
-    let n_paired_events = interior_fs.iter().filter(|x| x.2).count();
-    let n_comp_pairs = n_paired_events / 2;
-    let mut exact_fs_penalty = if interior_fs.is_empty() {
-        3.0f64.ln()
-    } else {
-        let mut p = elias_rissanen_nats(interior_fs.len());
-        p += (n_comp_pairs as f64) * ((l_nt as f64).ln() + std::f64::consts::LN_2 + 7.5);
-        let mut paired_rem = n_comp_pairs * 2;
-        for &(_, shift, is_p) in &interior_fs {
-            if is_p && paired_rem > 0 {
-                paired_rem -= 1;
-            } else {
-                p += (l_nt as f64).ln() + std::f64::consts::LN_2 + (shift as f64) * 4.0f64.ln();
-            }
+    // (exact match with `is_term_1` / `is_term_2` in the DP above).
+    let mut interior_fs: Vec<(usize, u8, bool, &'static str, String)> = Vec::new();
+    let mut terminal_fs: Vec<(usize, u8, bool, &'static str, String)> = Vec::new();
+    let mut clipped_nt: usize = 0;
+    for ev in rev_fs {
+        let (nt_pos, shift, _, _, _) = ev;
+        let is_terminal =
+            (nt_pos + (shift as usize) <= 2) || (nt_pos >= l_nt.saturating_sub(2));
+        if !is_terminal {
+            interior_fs.push(ev);
+        } else {
+            clipped_nt += shift as usize;
+            terminal_fs.push(ev);
         }
-        p
-    };
-    if interior_fs.len() < rev_fs.len() && !interior_fs.is_empty() {
-        exact_fs_penalty += 3.0f64.ln();
     }
 
-    let denom_ev = interior_fs.len().max(1) as f64;
-    let net_gain_each = (score_fs - score_inframe) / denom_ev;
-    let events: Vec<FrameshiftEvent> = interior_fs
-        .into_iter()
-        .map(|(nt_pos, shift, _)| FrameshiftEvent {
-            seq_id: seq_target.id.clone(),
-            approx_codon_pos: nt_pos / 3,
-            nt_pos,
-            phase_shift: shift,
-            mdl_gain_nats: net_gain_each,
-        })
-        .collect();
+    // Prefix-decodable edit description length charging coordinates, shift type, rarity prior,
+    // and excised/imputed base identities (matching Eq. S20 + base-identity bits), plus exact
+    // 3*ln(4) triplet bits for any residual internal stop wildcarded in a pseudogene.
+    let mut exact_fs_penalty = (wildcarded_internal_stops as f64) * 3.0 * ln4;
+    if clipped_nt > 0 {
+        exact_fs_penalty += 3.0f64.ln() + (clipped_nt as f64) * ln4;
+    }
+    if !interior_fs.is_empty() {
+        exact_fs_penalty += elias_rissanen_nats(interior_fs.len());
+        let mut paired_positions: Vec<usize> = Vec::new();
+        for &(nt_pos, shift, is_p, _, _) in &interior_fs {
+            if is_p {
+                paired_positions.push(nt_pos);
+            } else {
+                exact_fs_penalty += (l_nt as f64).ln() + ln4 + (shift as f64) * ln4 + 6.0;
+            }
+        }
+        let mut pi = 0usize;
+        while pi + 1 < paired_positions.len() {
+            let span_nt = paired_positions[pi + 1].saturating_sub(paired_positions[pi]);
+            exact_fs_penalty += (l_nt as f64).ln()
+                + std::f64::consts::LN_2
+                + elias_rissanen_nats(span_nt)
+                + 3.0 * ln4
+                + 4.5;
+            pi += 2;
+        }
+        if pi < paired_positions.len() {
+            exact_fs_penalty += (l_nt as f64).ln() + ln4 + ln4 + 6.0;
+        }
+    }
+
+    let mut events: Vec<FrameshiftEvent> = if !interior_fs.is_empty() {
+        let denom_ev = interior_fs.len() as f64;
+        let net_gain_each = (score_fs - score_inframe) / denom_ev;
+        interior_fs
+            .into_iter()
+            .map(|(nt_pos, shift, _, edit_kind, orig_bases)| FrameshiftEvent {
+                seq_id: seq_target.id.clone(),
+                approx_codon_pos: nt_pos / 3,
+                nt_pos,
+                phase_shift: shift,
+                mdl_gain_nats: net_gain_each,
+                edit_kind: edit_kind.to_string(),
+                orig_bases,
+            })
+            .collect()
+    } else {
+        // Log terminal-only phase/3' clipping transparently so repaired sequences always carry provenance.
+        let denom_ev = terminal_fs.len().max(1) as f64;
+        let net_gain_each = (score_fs - score_inframe) / denom_ev;
+        terminal_fs
+            .into_iter()
+            .map(|(nt_pos, shift, _, _, orig_bases)| FrameshiftEvent {
+                seq_id: seq_target.id.clone(),
+                approx_codon_pos: nt_pos / 3,
+                nt_pos,
+                phase_shift: shift,
+                mdl_gain_nats: net_gain_each,
+                edit_kind: "term_clip".to_string(),
+                orig_bases,
+            })
+            .collect()
+    };
+    let _ = &mut events;
 
     let mut rep_tokens = Vec::with_capacity(rev_codons.len());
     let mut rep_ambig_masks = Vec::with_capacity(rev_codons.len());
@@ -5230,7 +5437,8 @@ pub fn attempt_frameshift_repair_with_margin(
         nt_masks: rep_nt_masks,
         nt_raw_chars: rep_nt_chars,
         token_ascii: rep_token_ascii,
-        has_unambiguous_internal_stop: false,
+        has_unambiguous_internal_stop: wildcarded_internal_stops > 0,
+        orig_raw_seq: seq_target.orig_raw_seq.clone(),
     };
 
     Some((repaired, events, exact_fs_penalty))
@@ -5377,7 +5585,7 @@ fn analyze_coarse_bubble_biophysics(
     )
 }
 
-fn extract_multiscale_segments(
+pub(crate) fn extract_multiscale_segments(
     seq_x: &EncodedSeq,
     seq_y: &EncodedSeq,
     fine_edges: &[SparseHomologyEdge],
@@ -5936,40 +6144,52 @@ pub fn evaluate_pair_homology_prepared(
             scr_gain < -12.0
         };
         if reject {
-            let scr_hom_joint = null_joint_nats - scr_gain;
-            let res = PairHomologyResult {
-                id_x: px.seq.id.clone(),
-                id_y: py.seq.id.clone(),
-                len_x: lx,
-                len_y: ly,
-                null_joint_nats,
-                hom_joint_nats: scr_hom_joint,
-                mdl_gain_nats: scr_gain,
-                homology_posterior: mdl_gain_to_prob(scr_gain),
-                est_t_primary: tables.regimes[g_deep].t_primary,
-                est_t_syn: if mode == SeqMode::Codon {
-                    Some(tables.regimes[g_deep].t_syn)
-                } else {
-                    None
-                },
-                est_f_shared: 0.02,
-                fine_edges: Vec::new(),
-                bubble_post_x: if compute_posteriors {
-                    vec![0.0; lx]
-                } else {
-                    Vec::new()
-                },
-                bubble_post_y: if compute_posteriors {
-                    vec![0.0; ly]
-                } else {
-                    Vec::new()
-                },
-                fine_cov_x: Vec::new(),
-                fine_cov_y: Vec::new(),
-                segments: Vec::new(),
-                frameshifts,
+            // Symmetrize the quick-rejection score with the mirror direction at g_deep
+            // so returned `mdl_gain_nats` is always symmetric in (X, Y).
+            let mirror_gain = if use_xy_primary {
+                eval_yx(g_deep, &mut ln_p_yx_all);
+                l0_x + ln_p_yx_all[g_deep].unwrap() - len_nats_x - fs_extra_nats
+            } else {
+                eval_xy(g_deep, &mut ln_p_xy_all);
+                l0_y + ln_p_xy_all[g_deep].unwrap() - len_nats_y - fs_extra_nats
             };
-            return (res, None);
+            let sym_gain = 0.5 * (scr_gain + mirror_gain);
+            if sym_gain < -12.0 {
+                let scr_hom_joint = null_joint_nats - sym_gain;
+                let res = PairHomologyResult {
+                    id_x: px.seq.id.clone(),
+                    id_y: py.seq.id.clone(),
+                    len_x: lx,
+                    len_y: ly,
+                    null_joint_nats,
+                    hom_joint_nats: scr_hom_joint,
+                    mdl_gain_nats: sym_gain,
+                    homology_posterior: mdl_gain_to_prob(sym_gain),
+                    est_t_primary: tables.regimes[g_deep].t_primary,
+                    est_t_syn: if mode == SeqMode::Codon {
+                        Some(tables.regimes[g_deep].t_syn)
+                    } else {
+                        None
+                    },
+                    est_f_shared: 0.02,
+                    fine_edges: Vec::new(),
+                    bubble_post_x: if compute_posteriors {
+                        vec![0.0; lx]
+                    } else {
+                        Vec::new()
+                    },
+                    bubble_post_y: if compute_posteriors {
+                        vec![0.0; ly]
+                    } else {
+                        Vec::new()
+                    },
+                    fine_cov_x: Vec::new(),
+                    fine_cov_y: Vec::new(),
+                    segments: Vec::new(),
+                    frameshifts,
+                };
+                return (res, None);
+            }
         }
     }
 
@@ -6053,7 +6273,7 @@ pub fn evaluate_pair_homology_prepared(
         // Unified empirical likelihood-peak refinement in short->long direction, followed by
         // symmetric evaluation over the posterior peak (strict Kraft sub-probability via -ln(G))
         let skeleton: &[usize] = if mode == SeqMode::Codon {
-            &[0, 2, 5, 7, 9, 11, 13]
+            &[0, 2, 4, 6, 8, 10, 12]
         } else {
             &[1, 3, 5, 7]
         };
@@ -6243,6 +6463,8 @@ pub fn evaluate_pair_homology(
     let mut frameshifts = Vec::new();
     let mut fs_extra_nats = 0.0;
 
+    let mut x_repaired = false;
+    let mut y_repaired = false;
     if mode == SeqMode::Codon {
         let y_needs_audit =
             !seq_y.nt_tokens.len().is_multiple_of(3) || seq_y.has_unambiguous_internal_stop;
@@ -6254,6 +6476,7 @@ pub fn evaluate_pair_homology(
                 seq_y = rep_y;
                 frameshifts.extend(evs);
                 fs_extra_nats += pen;
+                y_repaired = true;
             }
         }
         if x_needs_audit {
@@ -6261,6 +6484,7 @@ pub fn evaluate_pair_homology(
                 seq_x = rep_x;
                 frameshifts.extend(evs);
                 fs_extra_nats += pen;
+                x_repaired = true;
             }
         }
     }
@@ -6268,7 +6492,7 @@ pub fn evaluate_pair_homology(
     let tables = get_global_regime_tables(mode, gc);
     let px = PreparedSeq::new(seq_x, gc);
     let py = PreparedSeq::new(seq_y, gc);
-    let (res, _) = evaluate_pair_homology_prepared(
+    let (mut res, _) = evaluate_pair_homology_prepared(
         &px,
         &py,
         gc,
@@ -6277,5 +6501,40 @@ pub fn evaluate_pair_homology(
         frameshifts,
         fs_extra_nats,
     );
+    // Keep null baseline strictly independent of X-guided frameshift edits:
+    // evaluate L_0 on the raw pre-repair input sequences (+ exact ln(4) per trailing partial-codon nt).
+    if x_repaired || y_repaired {
+        let ln4 = 4.0f64.ln();
+        let bg_pi = default_background_pi(mode, gc);
+        let raw_l0_x = if x_repaired {
+            SingleSeqNullProfile::compute_with_masks(
+                &seq_x_in.tokens,
+                &seq_x_in.ambig_masks,
+                seq_x_in.alphabet_size(),
+                &bg_pi,
+            )
+            .payload_nats
+                + geometric_len_nats(seq_x_in.len())
+                + ((seq_x_in.nt_tokens.len() % 3) as f64) * ln4
+        } else {
+            px.l0_nats
+        };
+        let raw_l0_y = if y_repaired {
+            SingleSeqNullProfile::compute_with_masks(
+                &seq_y_in.tokens,
+                &seq_y_in.ambig_masks,
+                seq_y_in.alphabet_size(),
+                &bg_pi,
+            )
+            .payload_nats
+                + geometric_len_nats(seq_y_in.len())
+                + ((seq_y_in.nt_tokens.len() % 3) as f64) * ln4
+        } else {
+            py.l0_nats
+        };
+        res.null_joint_nats = raw_l0_x + raw_l0_y;
+        res.mdl_gain_nats = res.null_joint_nats - res.hom_joint_nats;
+        res.homology_posterior = mdl_gain_to_prob(res.mdl_gain_nats);
+    }
     res
 }

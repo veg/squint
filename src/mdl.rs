@@ -3,8 +3,9 @@
 pub const NEG_INF: f64 = f64::NEG_INFINITY;
 pub const MAX_REPEAT_PERIOD: usize = 12;
 
-/// Exact Elias-Rissanen universal prefix code over non-negative integers n >= 0,
-/// satisfying \sum_{n=0}^{\infty} exp(-L_N(n)) == 1 identically (Bushwhacker Eq. 1).
+/// Exact Kraft-tight telescoping log-tail universal integer code over non-negative integers n >= 0,
+/// with P(0) = 1/2 and P(n) = (ln 2 / 2) * (1 / ln(n+1) - 1 / ln(n+2)) for n >= 1,
+/// satisfying \sum_{n=0}^{\infty} exp(-L_N(n)) == 1 identically (asymptotic length ~ ln n + 2 ln ln n).
 #[inline]
 pub fn elias_rissanen_nats(n: usize) -> f64 {
     if n == 0 {

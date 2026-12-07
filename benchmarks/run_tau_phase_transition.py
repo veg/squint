@@ -410,7 +410,7 @@ def evaluate_alignment(
     tp = len(ref_pairs & test_pairs)
     fp = emitted_n - tp
 
-    prec = tp / emitted_n if emitted_n > 0 else 1.0
+    prec = tp / emitted_n if emitted_n > 0 else None
     fdr = fp / emitted_n if emitted_n > 0 else 0.0
     rec = tp / oracle_n if oracle_n > 0 else 1.0
     f1 = 2.0 * tp / (emitted_n + oracle_n) if (emitted_n + oracle_n) > 0 else 1.0
@@ -419,7 +419,7 @@ def evaluate_alignment(
 
     core_emitted = len(test_core_pairs)
     core_tp = len(core_pairs & test_core_pairs)
-    core_prec = core_tp / core_emitted if core_emitted > 0 else 1.0
+    core_prec = core_tp / core_emitted if core_emitted > 0 else None
     core_rec = core_tp / max(1, len(core_pairs))
 
     return {
@@ -590,6 +590,24 @@ def simulate_cohort(
     raise ValueError(f"Unknown model: {model}")
 
 
+BENCH_THREADS = max(1, int(os.environ.get("SQUINT_BENCH_THREADS", "1")))
+_MUSCLE_IS_V5: bool | None = None
+
+
+def _muscle_cmd(in_fa: Path, out_fa: Path) -> list[str]:
+    global _MUSCLE_IS_V5
+    if _MUSCLE_IS_V5 is None:
+        try:
+            ver = subprocess.run([MUSCLE_BIN, "-version"], capture_output=True, text=True)
+            txt = (ver.stdout + ver.stderr).lower()
+            _MUSCLE_IS_V5 = ("muscle 5" in txt) or ("muscle v5" in txt)
+        except OSError:
+            _MUSCLE_IS_V5 = False
+    if _MUSCLE_IS_V5:
+        return [MUSCLE_BIN, "-align", str(in_fa), "-output", str(out_fa), "-threads", str(BENCH_THREADS)]
+    return [MUSCLE_BIN, "-in", str(in_fa), "-out", str(out_fa), "-quiet"]
+
+
 def run_aligner(
     tool: str,
     squint_mode: str,
@@ -602,7 +620,16 @@ def run_aligner(
     if tool == "squint":
         sq_js = tmp / "sq_ledger.json"
         subprocess.run(
-            [str(SQUINT_BIN), str(ug_path), "-j", str(sq_js), "--mode", squint_mode],
+            [
+                str(SQUINT_BIN),
+                str(ug_path),
+                "-j",
+                str(sq_js),
+                "--mode",
+                squint_mode,
+                "-T",
+                str(BENCH_THREADS),
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -622,7 +649,16 @@ def run_aligner(
 
     if tool == "mafft":
         proc = subprocess.run(
-            [MAFFT_BIN, "--localpair", "--maxiterate", "1000", "--quiet", str(ug_path)],
+            [
+                MAFFT_BIN,
+                "--localpair",
+                "--maxiterate",
+                "1000",
+                "--thread",
+                str(BENCH_THREADS),
+                "--quiet",
+                str(ug_path),
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -632,7 +668,7 @@ def run_aligner(
     if tool == "muscle":
         out_fa = tmp / "mu.fa"
         subprocess.run(
-            [MUSCLE_BIN, "-in", str(ug_path), "-out", str(out_fa), "-quiet"],
+            _muscle_cmd(ug_path, out_fa),
             capture_output=True,
             text=True,
             check=True,
@@ -642,7 +678,15 @@ def run_aligner(
     if tool == "clustalo":
         out_fa = tmp / "cl.fa"
         subprocess.run(
-            [CLUSTALO_BIN, "-i", str(ug_path), "-o", str(out_fa), "--threads=1", "--force"],
+            [
+                CLUSTALO_BIN,
+                "-i",
+                str(ug_path),
+                "-o",
+                str(out_fa),
+                f"--threads={BENCH_THREADS}",
+                "--force",
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -911,7 +955,11 @@ def main() -> int:
                             "oracle_pairs": ev["oracle_pairs"],
                             "tp_pairs": ev["tp_pairs"],
                             "fp_pairs": ev["fp_pairs"],
-                            "Pair_Prec": round(ev["Pair_Prec"], 6),
+                            "Pair_Prec": (
+                                round(ev["Pair_Prec"], 6)
+                                if ev["Pair_Prec"] is not None
+                                else None
+                            ),
                             "FDR_pair": round(ev["FDR_pair"], 6),
                             "Pair_Recall_Q": round(ev["Pair_Recall_Q"], 6),
                             "Pair_F1": round(ev["Pair_F1"], 6),
@@ -921,7 +969,11 @@ def main() -> int:
                                 if ev["Apparent_Pct_ID"] is not None
                                 else None
                             ),
-                            "Core_Pair_Prec": round(ev["Core_Pair_Prec"], 6),
+                            "Core_Pair_Prec": (
+                                round(ev["Core_Pair_Prec"], 6)
+                                if ev["Core_Pair_Prec"] is not None
+                                else None
+                            ),
                             "Core_Pair_Recall_Q": round(ev["Core_Pair_Recall_Q"], 6),
                             "CrossRoot_Emitted_Pairs": ev["CrossRoot_Emitted_Pairs"],
                             "CrossRoot_FP_Pairs": ev["CrossRoot_FP_Pairs"],
@@ -951,11 +1003,21 @@ def main() -> int:
                         if mf_row["Apparent_Pct_ID"] is not None
                         else " n/a "
                     )
+                    sq_prec_s = (
+                        f"{sq_row['Pair_Prec']:.3f}"
+                        if sq_row["Pair_Prec"] is not None
+                        else "  n/a"
+                    )
+                    mf_prec_s = (
+                        f"{mf_row['Pair_Prec']:.3f}"
+                        if mf_row["Pair_Prec"] is not None
+                        else "  n/a"
+                    )
                     print(
                         f"[{idx:03d}/{total_cohorts}] {mod:25s} tau={tau:4.2f} s={seed} "
                         f"| Oracle: ID={true_id_s} dL={mdl_o['delta_L_KT_nats']:+7.1f} "
-                        f"| SQ: K={sq_row['num_components']} Prec={sq_row['Pair_Prec']:.3f} Q={sq_row['Pair_Recall_Q']:.3f} dL={sq_row['delta_L_KT_nats']:+6.1f} "
-                        f"| MF: Prec={mf_row['Pair_Prec']:.3f} Q={mf_row['Pair_Recall_Q']:.3f} appID={mf_id_s} dL={mf_row['delta_L_KT_nats']:+7.1f}",
+                        f"| SQ: K={sq_row['num_components']} Prec={sq_prec_s} Q={sq_row['Pair_Recall_Q']:.3f} dL={sq_row['delta_L_KT_nats']:+6.1f} "
+                        f"| MF: Prec={mf_prec_s} Q={mf_row['Pair_Recall_Q']:.3f} appID={mf_id_s} dL={mf_row['delta_L_KT_nats']:+7.1f}",
                         flush=True,
                     )
 

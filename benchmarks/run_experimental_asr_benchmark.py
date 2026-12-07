@@ -11,6 +11,7 @@ import csv
 import difflib
 import json
 import math
+import os
 import subprocess
 import tempfile
 import time
@@ -19,8 +20,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 BIN = ROOT / "target" / "release" / "squint"
 EXP_DIR = ROOT / "benchmarks" / "experimental_asr"
-RANDALL_DIR = Path("/Users/sergei/Projects/ASR/data/randall2016")
-RANDALL_CDS = Path("/Users/sergei/Projects/ASR/work_codon/Randall2016_DsRed/Randall2016_DsRed_MG_F1X4_G4_cds.fa")
+RANDALL_DIR = Path(os.environ.get("RANDALL_DATA_DIR", str(EXP_DIR / "randall2016")))
+RANDALL_CDS = Path(
+    os.environ.get(
+        "RANDALL_CDS_PATH",
+        str(RANDALL_DIR / "Randall2016_DsRed_MG_F1X4_G4_cds.fa"),
+    )
+)
 OUT_JSON = ROOT / "benchmarks" / "experimental_asr_summary.json"
 
 CODON_TO_AA = {

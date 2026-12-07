@@ -12,12 +12,13 @@ Option 1 Nature-grade editorial 4-panel figure:
   C  Vertebrate Anelloviridae packaging arm: charge homeostasis across 16 host clades (anello_audit.json)
   D  Betacoronavirus inter-gene co-evolution across unaligned domains (viral_expansion_summary.json)
 
-Strictly styled to /Users/sergei/Dropbox/PROMPTS/nature_figure_aesthetic_prompt.md.
+Strictly styled to Nature figure editorial style guide.
 100% authentic empirical data; zero mock values.
 """
 
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import sqlite3
@@ -72,14 +73,14 @@ TERRA_BG  = "#F9EEEC"
 
 PLUM      = "#6C5B7B"
 
-ROOT    = Path("/Users/sergei/Projects/alignments")
+ROOT    = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 GP_JSON = ROOT / "benchmarks/horizon_experiments/hiv1_gp160_check/gp160_benchmark_summary.json"
 VIR_JSON = ROOT / "benchmarks/horizon_experiments/viral_expansion/results/viral_expansion_summary.json"
 COV_HDB = ROOT / "benchmarks/viral_deep_horizon/corona_and_ha/corona_spike.hdb"
 HA_HDB  = ROOT / "benchmarks/viral_deep_horizon/corona_and_ha/iav_h1_h19.hdb"
 ANE_JSON = ROOT / "benchmarks/viral_deep_horizon/anelloviridae/anello_audit.json"
 OUT_DIR = ROOT / "paper/figures"
-ART_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ART_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 CYSTEINES = [119, 126, 131, 157, 196, 205, 218, 228, 239, 247, 296, 331, 378, 385, 418, 445, 598, 604]
 
@@ -466,7 +467,9 @@ def main():
     out_png = OUT_DIR / "fig3_viral_horizon.png"
     fig.savefig(out_pdf, bbox_inches="tight", dpi=300)
     fig.savefig(out_png, bbox_inches="tight", dpi=260)
-    shutil.copy2(out_png, ART_DIR / "viral_expansion_tufte.png")
+    if ART_DIR is not None:
+        ART_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out_png, ART_DIR / "viral_expansion_tufte.png")
     plt.close(fig)
     print("Wrote:", out_pdf, out_png)
 

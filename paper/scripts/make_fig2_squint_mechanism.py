@@ -21,6 +21,7 @@ Muted, publication-grade Nature editorial palette across all three panels:
 
 from __future__ import annotations
 
+import os
 import math
 import shutil
 import sqlite3
@@ -51,10 +52,10 @@ mpl.rcParams.update({
     "ytick.major.width": 0.65,
 })
 
-ROOT = Path("/Users/sergei/Projects/alignments")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 FUS_HDB = ROOT / "benchmarks/horizon_experiments/exp1_across_horizon/hdb_partC/000_FUS.hdb"
 OUT_DIR = ROOT / "paper/figures"
-ARTIFACT_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ARTIFACT_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 # Esteemed Nature editorial palette (desaturated, print-safe, colorblind-friendly)
 INK = "#1E293B"
@@ -966,9 +967,11 @@ def main():
     png_out = OUT_DIR / "fig2_squint_mechanism.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ARTIFACT_DIR / "fig2_squint_mechanism.png")
+    if ARTIFACT_DIR is not None:
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ARTIFACT_DIR / "fig2_squint_mechanism.png")
     plt.close(fig)
-    print(f"Wrote {pdf_out} and {ARTIFACT_DIR / 'fig2_squint_mechanism.png'}")
+    print(f"Wrote {pdf_out} and {(ARTIFACT_DIR / 'fig2_squint_mechanism.png') if ARTIFACT_DIR is not None else png_out}")
 
 
 if __name__ == "__main__":

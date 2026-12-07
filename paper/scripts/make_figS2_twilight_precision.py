@@ -7,6 +7,7 @@ Across 607 Structural Protein Benchmarks (Track 2B Twilight Zone).
 from __future__ import annotations
 
 import csv
+import os
 import math
 import shutil
 from pathlib import Path
@@ -31,10 +32,10 @@ mpl.rcParams.update({
     "axes.linewidth": 0.7,
 })
 
-ROOT = Path("/Users/sergei/Projects/alignments")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 TRACK2B_CSV = ROOT / "benchmarks/silverback_overnight/aggregated/track2b_protein_structural.csv"
 OUT_DIR = ROOT / "paper/figures"
-ARTIFACT_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ARTIFACT_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 INK = "#1E293B"
 SUBINK = "#475569"
@@ -108,7 +109,9 @@ def main():
     png_out = OUT_DIR / "figS2_twilight_precision.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ARTIFACT_DIR / "figS2_twilight_precision.png")
+    if ARTIFACT_DIR is not None:
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ARTIFACT_DIR / "figS2_twilight_precision.png")
     plt.close(fig)
     print(f"Wrote {pdf_out}")
 

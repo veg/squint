@@ -481,6 +481,24 @@ def backtranslate_aa_alignment(aln_aa: dict[str, str], orig_codons: dict[str, li
     return out
 
 
+BENCH_THREADS = max(1, int(os.environ.get("SQUINT_BENCH_THREADS", "4")))
+_MUSCLE_IS_V5: bool | None = None
+
+
+def _muscle_cmd(in_fa: Path, out_fa: Path) -> list[str]:
+    global _MUSCLE_IS_V5
+    if _MUSCLE_IS_V5 is None:
+        try:
+            ver = subprocess.run(["muscle", "-version"], capture_output=True, text=True)
+            txt = (ver.stdout + ver.stderr).lower()
+            _MUSCLE_IS_V5 = ("muscle 5" in txt) or ("muscle v5" in txt)
+        except OSError:
+            _MUSCLE_IS_V5 = False
+    if _MUSCLE_IS_V5:
+        return ["muscle", "-align", str(in_fa), "-output", str(out_fa), "-threads", str(BENCH_THREADS)]
+    return ["muscle", "-in", str(in_fa), "-out", str(out_fa), "-quiet"]
+
+
 def run_aligner(tool: str, seqs: dict[str, str], mode: str) -> tuple[list[dict[str, str]], float]:
     with tempfile.TemporaryDirectory(prefix=f"noncirc_{tool}_") as td:
         tmp = Path(td)
@@ -491,7 +509,18 @@ def run_aligner(tool: str, seqs: dict[str, str], mode: str) -> tuple[list[dict[s
             out_js = tmp / "out.json"
             t0 = time.perf_counter()
             subprocess.run(
-                [str(SQUINT_BIN), str(inp), "-o", str(out_fa), "-j", str(out_js), "--mode", mode, "-T", "4"],
+                [
+                    str(SQUINT_BIN),
+                    str(inp),
+                    "-o",
+                    str(out_fa),
+                    "-j",
+                    str(out_js),
+                    "--mode",
+                    mode,
+                    "-T",
+                    str(BENCH_THREADS),
+                ],
                 check=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -516,7 +545,16 @@ def run_aligner(tool: str, seqs: dict[str, str], mode: str) -> tuple[list[dict[s
         t0 = time.perf_counter()
         if tool == "mafft":
             proc = subprocess.run(
-                ["mafft", "--quiet", "--thread", "4", "--localpair", "--maxiterate", "1000", str(inp)],
+                [
+                    "mafft",
+                    "--quiet",
+                    "--thread",
+                    str(BENCH_THREADS),
+                    "--localpair",
+                    "--maxiterate",
+                    "1000",
+                    str(inp),
+                ],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -524,11 +562,14 @@ def run_aligner(tool: str, seqs: dict[str, str], mode: str) -> tuple[list[dict[s
             raw_aln = parse_fasta(proc.stdout)
         elif tool == "muscle":
             out_fa = tmp / "mu.fa"
-            subprocess.run(["muscle", "-in", str(inp), "-out", str(out_fa), "-quiet"], check=True)
+            subprocess.run(_muscle_cmd(inp, out_fa), check=True)
             raw_aln = parse_fasta(out_fa.read_text())
         elif tool == "clustalo":
             out_fa = tmp / "cl.fa"
-            subprocess.run(["clustalo", "-i", str(inp), "-o", str(out_fa), "--threads=1", "--force"], check=True)
+            subprocess.run(
+                ["clustalo", "-i", str(inp), "-o", str(out_fa), f"--threads={BENCH_THREADS}", "--force"],
+                check=True,
+            )
             raw_aln = parse_fasta(out_fa.read_text())
         else:
             raise ValueError(tool)

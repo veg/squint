@@ -19,6 +19,7 @@ Styled identically to Figure 1's muted Nature editorial palette and crisp typogr
 from __future__ import annotations
 
 import csv
+import os
 import json
 import math
 import shutil
@@ -46,7 +47,7 @@ mpl.rcParams.update({
     "ytick.major.width": 0.65,
 })
 
-ROOT = Path("/Users/sergei/Projects/alignments")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 TAU_JSON = ROOT / "benchmarks/tau_phase_transition_summary.json"
 TRACK2A_JSON = ROOT / "benchmarks/silverback_overnight/aggregated/track2a_summary.json"
 TRACK2B_CSV = ROOT / "benchmarks/silverback_overnight/aggregated/track2b_protein_structural.csv"
@@ -55,7 +56,7 @@ PARTC_JSON = ROOT / "benchmarks/flagship_applications/results/partC_summary.json
 ABLATION_JSON = ROOT / "benchmarks/horizon_experiments/referee_controls/null_ablation_80families.json"
 
 OUT_DIR = ROOT / "paper/figures"
-ARTIFACT_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ARTIFACT_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 # Unified Nature editorial palette matching Figure 1
 INK = "#1E293B"
@@ -333,9 +334,11 @@ def main():
     png_out = OUT_DIR / "fig_validation_overview.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ARTIFACT_DIR / "fig_validation_overview.png")
+    if ARTIFACT_DIR is not None:
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ARTIFACT_DIR / "fig_validation_overview.png")
     plt.close(fig)
-    print(f"Wrote {pdf_out} and {ARTIFACT_DIR / 'fig_validation_overview.png'}")
+    print(f"Wrote {pdf_out} and {(ARTIFACT_DIR / 'fig_validation_overview.png') if ARTIFACT_DIR is not None else png_out}")
 
 
 if __name__ == "__main__":

@@ -25,16 +25,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-os.environ.setdefault("HIV_DATA_DIR", "/Users/sergei/Projects/HIV-recombination/data")
+os.environ.setdefault("HIV_DATA_DIR", str(pathlib.Path(__file__).resolve().parents[2] / "benchmarks" / "external_data" / "hiv_data"))
 
-ROOT_DIR = pathlib.Path("/Users/sergei/Projects/alignments")
+ROOT_DIR = pathlib.Path(os.environ.get("SQUINT_ROOT", str(pathlib.Path(__file__).resolve().parents[2])))
 BENCH_DIR = ROOT_DIR / "benchmarks"
 PAPER_DIR = ROOT_DIR / "paper"
 OUT_PDF = PAPER_DIR / "figures" / "fig1_vpu_vpx_stage.pdf"
 OUT_PNG = PAPER_DIR / "figures" / "fig1_vpu_vpx_stage.png"
-ARTIFACT_PNG = pathlib.Path(
-    "/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc/fig1_vpu_vpx_stage.png"
-)
+ARTIFACT_PNG = pathlib.Path(os.environ["SQUINT_ARTIFACT_DIR"]) / "fig1_vpu_vpx_stage.png" if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 sys.path.insert(0, str(BENCH_DIR))
 from run_difficult_genomes_benchmark import WORK_DIR, build_c1b_dataset  # noqa: E402
@@ -446,7 +444,9 @@ def main() -> None:
     OUT_PDF.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(OUT_PDF)
     fig.savefig(OUT_PNG, dpi=350)
-    shutil.copyfile(OUT_PNG, ARTIFACT_PNG)
+    if ARTIFACT_PNG is not None:
+        ARTIFACT_PNG.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(OUT_PNG, ARTIFACT_PNG)
     plt.close(fig)
     print("Wrote:", OUT_PDF)
 

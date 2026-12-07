@@ -10,6 +10,7 @@ Reads strictly from:
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 from pathlib import Path
@@ -19,10 +20,11 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch, Patch
 import numpy as np
 
-DATA_JSON = Path("/Users/sergei/Projects/alignments/benchmarks/horizon_experiments/homology_atlas_fractions.json")
-OUT_PDF = Path("/Users/sergei/Projects/alignments/paper/figures/fig8_homology_atlas.pdf")
-OUT_PNG = Path("/Users/sergei/Projects/alignments/paper/figures/fig8_homology_atlas.png")
-ART_PNG = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc/fig8_homology_atlas.png")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
+DATA_JSON = ROOT / "benchmarks/horizon_experiments/homology_atlas_fractions.json"
+OUT_PDF = ROOT / "paper/figures/fig8_homology_atlas.pdf"
+OUT_PNG = ROOT / "paper/figures/fig8_homology_atlas.png"
+ART_PNG = Path(os.environ["SQUINT_ARTIFACT_DIR"]) / "fig8_homology_atlas.png" if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 mpl.rcParams.update({
     "font.family": "sans-serif",
@@ -166,7 +168,9 @@ def main():
     OUT_PDF.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(OUT_PDF, bbox_inches="tight", dpi=300)
     fig.savefig(OUT_PNG, bbox_inches="tight", dpi=260)
-    shutil.copy2(OUT_PNG, ART_PNG)
+    if ART_PNG is not None:
+        ART_PNG.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(OUT_PNG, ART_PNG)
     plt.close(fig)
     print("Wrote:", OUT_PDF, OUT_PNG)
 

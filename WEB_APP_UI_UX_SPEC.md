@@ -2,7 +2,6 @@
 
 **Status:** Production Blueprint (`v1.0`)
 **Target Repository:** `https://github.com/veg/squint` (`docs/index.html`)
-**Adapted From:** `/Users/sergei/Projects/trees/WEB_APP_UI_UX_SPEC.md`
 
 ---
 
@@ -19,7 +18,7 @@ The SQUINT WebAssembly workbench follows a **Dieter Rams / Braun Industrial Func
 6. **Pre-Flight Compute & Memory Gate:** Inspects $(N, \sum L)$ before launching Stage 1+ WASM alignment and warns only when cohort dimensions predict heavy browser latency or memory footprint, offering Stage 0 QA-only inspection or full alignment.
 7. **Linked Multi-Scale Views:** Clicking a homology component pill updates both Stage 1 (guide tree) and Stage 2 (multi-scale alignment); clicking a horizon bubble card scrolls and highlights its genomic/sequence window in the matrix canvas; clicking a column in the top provenance barcode scrolls directly to that locus.
 8. **Overflow-Proof Responsive Chrome:** Strict `max-width: 100vw; overflow-x: hidden;` across `390px` mobile, `1024px` tablet/laptop, and `1440px–2560px+` desktop monitors via the two-row `.topbar` contract at `<= 1260px`.
-9. **100% Client-Side Privacy & Reproducibility:** All parsing, Fixed-Share $M_0$ profiling, 5-state Kraft-tight Forward-Backward scoring, progressive profile alignment, and `.hnex` subsetting execute locally inside a dedicated Web Worker (`worker.js` + `pkg/squint_bg.wasm`). Zero empirical substitution matrices are used anywhere.
+9. **100% Client-Side Privacy & Reproducibility:** All parsing, Fixed-Share $M_0$ profiling, 7-state pairwise Kraft-tight Forward-Backward scoring, 5-state progressive profile alignment, scale-aware Inside-Outside ASR, and `.hnex` subsetting execute locally inside a dedicated Web Worker (`worker.js` + `pkg/squint_bg.wasm`). Zero empirical substitution matrices are used anywhere.
 10. **Strict Scientific Integrity:** Every metric, code length ($L_0$, $L_{\text{prov}}$, $\Delta L$ in nats), posterior $P_{\text{fine}}$, component $K$, repaired frameshift, and horizon bubble is computed directly by Rust WebAssembly on authentic sequence data — never hardcoded or synthesized in JavaScript.
 
 ---

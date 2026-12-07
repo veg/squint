@@ -2091,11 +2091,14 @@ mod tests {
             macro_biophys_gain_nats: 2.34,
             delta_hydropathy: -0.45,
             delta_charge: 0.12,
+            delta_gc: None,
+            delta_purine: None,
         };
 
         CohortHomologyLedger {
             mode: SeqMode::Protein,
             mito_tga_trp: false,
+            genetic_code_id: 1,
             num_sequences: 4,
             raw_null_cohort_nats: 320.0,
             provenance_cohort_nats: 180.0,
@@ -2113,6 +2116,7 @@ mod tests {
                     ("B1".into(), strip_gaps(row_b1)),
                     ("B2".into(), strip_gaps(row_b2)),
                 ],
+                orig_input_seqs: Vec::new(),
                 num_columns: 36,
                 num_global_fine_cols: 22,
                 num_clade_local_cols: 14,
@@ -3334,16 +3338,32 @@ mod tests {
         );
 
         let mut keep = vec![true; fs_nt.len()];
+        let mut ins_at: Vec<usize> = Vec::new();
         for ev in &comp.frameshifts_repaired {
-            for idx in ev.nt_pos..(ev.nt_pos + ev.phase_shift as usize).min(fs_nt.len()) {
-                keep[idx] = false;
+            if ev.edit_kind == "del_cod2" {
+                ins_at.push(ev.nt_pos.min(fs_nt.len()));
+            } else {
+                for idx in ev.nt_pos..(ev.nt_pos + ev.phase_shift as usize).min(fs_nt.len()) {
+                    keep[idx] = false;
+                }
             }
         }
-        let expected_repaired: Vec<u8> = fs_nt
-            .iter()
-            .zip(keep.iter())
-            .filter_map(|(&b, &k)| if k { Some(b) } else { None })
-            .collect();
+        ins_at.sort_unstable();
+        let mut expected_repaired: Vec<u8> = Vec::with_capacity(fs_nt.len() + ins_at.len());
+        let mut ins_i = 0usize;
+        for (idx, (&b, &k)) in fs_nt.iter().zip(keep.iter()).enumerate() {
+            while ins_i < ins_at.len() && ins_at[ins_i] == idx {
+                expected_repaired.push(b'N');
+                ins_i += 1;
+            }
+            if k {
+                expected_repaired.push(b);
+            }
+        }
+        while ins_i < ins_at.len() {
+            expected_repaired.push(b'N');
+            ins_i += 1;
+        }
         let fs_aln = comp
             .aligned_fasta
             .iter()
@@ -3356,7 +3376,7 @@ mod tests {
             .collect();
         assert_eq!(
             fs_ungapped, expected_repaired,
-            "Repaired FS_COMP sequence did not match strict excised subsequence"
+            "Repaired FS_COMP sequence did not match exact frameshift edit replay"
         );
         assert!(
             comp.num_global_fine_cols >= 88,

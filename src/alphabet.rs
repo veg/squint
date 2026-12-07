@@ -72,7 +72,7 @@ pub const AA_PROPERTIES: [[f64; 3]; 20] = [
 ];
 
 /// Alignment-free experimental properties of isolated amino acids (`ACDEFGHIKLMNPQRSTVWY`):
-/// [Kyte-Doolittle hydropathy, Grantham polarity, Grantham volume / 100, net formal charge at pH 7.4, aromatic pi-ring electron count]
+/// [Kyte-Doolittle hydropathy, Grantham polarity, Grantham volume / 100, net formal charge at pH 7.4, aromatic ring heavy-atom count (F=6, H=5, W=9, Y=6)]
 pub const AA_INTRINSIC_PROPS: [[f64; 5]; 20] = [
     [ 1.8,  8.1, 0.31,  0.0, 0.0], // A
     [ 2.5,  5.5, 0.55,  0.0, 0.0], // C
@@ -214,9 +214,12 @@ pub const TRIPLET_TO_AA: [Option<u8>; 64] = [
     Some(9), Some(4), Some(9), Some(4),
 ];
 
-/// Precomputed genetic code lookup tables for sense codons (61 universal or 62 mitochondrial TGA=Trp).
+/// Precomputed genetic code lookup tables for sense codons
+/// (NCBI Table 1 Standard = 61, Table 2 Vertebrate Mito = 60, Table 4 Mito TGA=Trp = 62, Table 11 Bacterial = 61).
 #[derive(Debug, Clone)]
 pub struct GeneticCode {
+    /// NCBI translation table ID (1 = Standard, 2 = Vertebrate Mito, 4 = Mito TGA=Trp, 11 = Bacterial).
+    pub table_id: u8,
     pub num_sense: usize,
     pub mito_tga_trp: bool,
     pub triplet_to_sense: [Option<u8>; 64],
@@ -228,7 +231,7 @@ pub struct GeneticCode {
 }
 
 impl GeneticCode {
-    fn from_table(table: &[Option<u8>; 64], mito_tga_trp: bool) -> Self {
+    fn from_table(table: &[Option<u8>; 64], table_id: u8, mito_tga_trp: bool) -> Self {
         let mut triplet_to_sense = [None; 64];
         let mut sense_to_triplet = Vec::with_capacity(62);
         let mut sense_to_aa = Vec::with_capacity(62);
@@ -270,6 +273,7 @@ impl GeneticCode {
         }
 
         Self {
+            table_id,
             num_sense,
             mito_tga_trp,
             triplet_to_sense,
@@ -282,17 +286,74 @@ impl GeneticCode {
     }
 
     pub fn standard() -> Self {
-        let gc = Self::from_table(&TRIPLET_TO_AA, false);
+        let gc = Self::from_table(&TRIPLET_TO_AA, 1, false);
         assert_eq!(gc.num_sense, 61);
         gc
     }
 
+    /// Mold, protozoan, and coelenterate mitochondrial / Mycoplasma code (NCBI Translation Table 4):
+    /// TGA -> Trp (W) (62 sense codons).
     pub fn mitochondrial_tga_trp() -> Self {
         let mut tbl = TRIPLET_TO_AA;
         tbl[56] = Some(18); // TGA -> Trp (W)
-        let gc = Self::from_table(&tbl, true);
+        let gc = Self::from_table(&tbl, 4, true);
         assert_eq!(gc.num_sense, 62);
         gc
+    }
+
+    /// Vertebrate mitochondrial genetic code (NCBI Translation Table 2):
+    /// TGA -> Trp (W), ATA -> Met (M), AGA -> Stop, AGG -> Stop (60 sense codons).
+    pub fn vertebrate_mitochondrial() -> Self {
+        let mut tbl = TRIPLET_TO_AA;
+        tbl[8] = None; // AGA -> Stop
+        tbl[10] = None; // AGG -> Stop
+        tbl[12] = Some(10); // ATA -> Met (M)
+        tbl[56] = Some(18); // TGA -> Trp (W)
+        let gc = Self::from_table(&tbl, 2, true);
+        assert_eq!(gc.num_sense, 60);
+        gc
+    }
+
+    /// Construct a `GeneticCode` from an NCBI translation table ID.
+    /// Currently supports: 1 (Standard), 2 (Vertebrate Mitochondrial), 4 (Mold/Protozoan Mito TGA=Trp),
+    /// and 11 (Bacterial/Archaeal/Plant Plastid — identical sense-codon mapping to Table 1).
+    pub fn from_table_id(table_id: u8) -> Result<Self, String> {
+        match table_id {
+            1 => Ok(Self::standard()),
+            2 => Ok(Self::vertebrate_mitochondrial()),
+            4 => Ok(Self::mitochondrial_tga_trp()),
+            11 => Ok(Self::from_table(&TRIPLET_TO_AA, 11, false)),
+            other => Err(format!(
+                "Unsupported NCBI genetic code table {other}. Supported: 1 (standard), 2 (vert-mito), 4 (mito-tga), 11 (bacterial)."
+            )),
+        }
+    }
+
+    /// Parse a CLI/UI genetic code specification (`auto`, `1`/`standard`, `2`/`vert-mito`, `4`/`mito-tga`, `11`/`bacterial`).
+    pub fn parse_spec(spec: &str) -> Result<Option<Self>, String> {
+        let low = spec.trim().to_ascii_lowercase();
+        match low.as_str() {
+            "" | "auto" => Ok(None),
+            "1" | "standard" | "universal" | "std" => Ok(Some(Self::standard())),
+            "2" | "vert-mito" | "vertebrate-mito" | "vertebrate_mitochondrial" => {
+                Ok(Some(Self::vertebrate_mitochondrial()))
+            }
+            "4" | "mito-tga" | "mito_tga_trp" => Ok(Some(Self::mitochondrial_tga_trp())),
+            "mito" => Err(
+                "Ambiguous genetic code 'mito'. Specify '2'/'vert-mito' (Vertebrate Mitochondrial) or '4'/'mito-tga' (Mold/Protozoan Mitochondrial TGA=Trp)."
+                    .to_string(),
+            ),
+            "11" | "bacterial" | "plastid" => Ok(Some(Self::from_table(&TRIPLET_TO_AA, 11, false))),
+            other => {
+                if let Ok(id) = other.parse::<u8>() {
+                    Self::from_table_id(id).map(Some)
+                } else {
+                    Err(format!(
+                        "Unknown genetic code '{spec}'. Expected auto|1|2|4|11|standard|vert-mito|mito-tga|bacterial."
+                    ))
+                }
+            }
+        }
     }
 
     /// Unsupervised cohort-level detection of mitochondrial `TGA = Trp` coding table:
@@ -445,6 +506,8 @@ pub struct EncodedSeq {
     pub nt_raw_chars: Vec<u8>,
     pub token_ascii: Vec<u8>,
     pub has_unambiguous_internal_stop: bool,
+    /// Unmodified raw input string preserved for lossless archive provenance.
+    pub orig_raw_seq: String,
 }
 
 impl EncodedSeq {
@@ -473,6 +536,7 @@ impl EncodedSeq {
     }
 
     pub fn from_raw(raw: &RawSeq, mode: SeqMode, gc: &GeneticCode) -> Self {
+        let orig_raw_seq = String::from_utf8_lossy(&raw.raw_bytes).into_owned();
         match mode {
             SeqMode::Protein => {
                 let mut tokens = Vec::with_capacity(raw.raw_bytes.len());
@@ -513,6 +577,7 @@ impl EncodedSeq {
                     nt_raw_chars: Vec::new(),
                     token_ascii,
                     has_unambiguous_internal_stop: false,
+                    orig_raw_seq,
                 }
             }
             SeqMode::Dna | SeqMode::Hybrid => {
@@ -556,6 +621,7 @@ impl EncodedSeq {
                     nt_raw_chars,
                     token_ascii,
                     has_unambiguous_internal_stop: false,
+                    orig_raw_seq,
                 }
             }
             SeqMode::Codon => {
@@ -569,18 +635,19 @@ impl EncodedSeq {
                         nt_raw_chars.push(b.to_ascii_uppercase());
                     }
                 }
+                // Keep full untrimmed nucleotides in `nt_tokens`/`nt_masks`/`nt_raw_chars` so
+                // frameshift repair inspects the complete input (even if len % 3 == 0 ends in a
+                // frame-0 stop triplet that is actually sense in a shifted reading frame).
+                let mut n_codons = nt_tokens.len() / 3;
                 if nt_tokens.len() >= 3 && nt_tokens.len() % 3 == 0 {
                     let n = nt_tokens.len();
                     if gc
                         .resolve_masks_to_sense_mask(nt_masks[n - 3], nt_masks[n - 2], nt_masks[n - 1])
                         == 0
                     {
-                        nt_tokens.truncate(n - 3);
-                        nt_masks.truncate(n - 3);
-                        nt_raw_chars.truncate(n - 3);
+                        n_codons = n_codons.saturating_sub(1);
                     }
                 }
-                let n_codons = nt_tokens.len() / 3;
                 let token_ascii = nt_raw_chars[..3 * n_codons].to_vec();
                 let mut tokens = Vec::with_capacity(n_codons);
                 let mut ambig_masks = Vec::with_capacity(n_codons);
@@ -614,6 +681,9 @@ impl EncodedSeq {
                             | nt_tokens[3 * c + 2];
                         let fallback_sense = if trip == 56 {
                             gc.triplet_to_sense[58].unwrap()
+                        } else if trip == 8 || trip == 10 {
+                            // Vertebrate mitochondrial AGA/AGG stop codons fall back to synonymous Arg (CGA=24)
+                            gc.triplet_to_sense[24].unwrap()
                         } else {
                             gc.triplet_to_sense[49].unwrap()
                         };
@@ -637,6 +707,7 @@ impl EncodedSeq {
                     nt_raw_chars,
                     token_ascii,
                     has_unambiguous_internal_stop,
+                    orig_raw_seq,
                 }
             }
         }
@@ -672,6 +743,7 @@ pub fn detect_seq_mode(seqs: &[RawSeq], gc: &GeneticCode) -> SeqMode {
         let n_cod = masks.len() / 3;
         if n_cod > 1 {
             // Check minimum-stop reading frame for partial/5'-clipped amplicons as well as frame 0
+            let mut best_eff_stops = usize::MAX;
             let mut best_stops = usize::MAX;
             let mut best_cod = 0usize;
             for phase in 0..3usize {
@@ -697,7 +769,8 @@ pub fn detect_seq_mode(seqs: &[RawSeq], gc: &GeneticCode) -> SeqMode {
                     }
                 }
                 let eff_st = if phase == 0 { st } else { st + 1 };
-                if informative_cod > 0 && eff_st < best_stops {
+                if informative_cod > 0 && eff_st < best_eff_stops {
+                    best_eff_stops = eff_st;
                     best_stops = st;
                     best_cod = informative_cod;
                 }
@@ -719,7 +792,7 @@ pub fn detect_seq_mode(seqs: &[RawSeq], gc: &GeneticCode) -> SeqMode {
 }
 
 pub fn parse_sequences_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
-    let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input).trim_start();
+    let trimmed = input.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if trimmed
         .as_bytes()
         .get(..6)
@@ -760,7 +833,7 @@ fn parse_phylip_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
     };
     let mut parts = hdr.split_whitespace();
     let ntax: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let _nchar: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let nchar: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     if ntax == 0 {
         return (Vec::new(), Vec::new());
     }
@@ -770,33 +843,74 @@ fn parse_phylip_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
         return (Vec::new(), Vec::new());
     }
 
+    // Detect sequential multi-line PHYLIP vs. interleaved PHYLIP:
+    // In sequential PHYLIP, each taxon's continuation lines appear immediately after its first line
+    // until `seq.len() >= nchar`, before the next taxon's `<id> <seq>` line starts.
     let mut ids: Vec<String> = Vec::with_capacity(ntax);
     let mut seqs: Vec<Vec<u8>> = Vec::with_capacity(ntax);
-    let mut idx = 0usize;
 
-    // First block: one row per taxon with `<id> <seq>`
-    while idx < rem.len() && ids.len() < ntax {
-        let mut sp = rem[idx].splitn(2, char::is_whitespace);
-        let id = sp.next().unwrap_or("seq").trim().to_string();
-        let body = sp.next().unwrap_or("");
-        let buf: Vec<u8> = body.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        idx += 1;
-        ids.push(id);
-        seqs.push(buf);
-    }
+    let first_has_two = rem.first().map_or(false, |l| {
+        let mut sp = l.splitn(2, char::is_whitespace);
+        sp.next().is_some() && sp.next().is_some()
+    });
+    let second_is_continuation = rem.get(1).map_or(false, |l| {
+        let trimmed = l.trim();
+        let first_len = rem[0]
+            .splitn(2, char::is_whitespace)
+            .nth(1)
+            .map_or(0, |b| b.bytes().filter(|c| !c.is_ascii_whitespace()).count());
+        first_len < nchar
+            && !trimmed.is_empty()
+            && !trimmed.contains(char::is_whitespace)
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || matches!(b, b'-' | b'.' | b'?' | b'*'))
+    });
 
-    // Handle interleaved continuation blocks OR sequential continuation lines
-    let mut t = 0usize;
-    while idx < rem.len() {
-        let cleaned: Vec<u8> = rem[idx]
-            .bytes()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
-        if !cleaned.is_empty() && !ids.is_empty() {
-            seqs[t % ids.len()].extend_from_slice(&cleaned);
-            t += 1;
+    if first_has_two && second_is_continuation {
+        // Sequential multi-line PHYLIP: read each taxon until nchar characters accumulated.
+        let mut idx = 0usize;
+        while idx < rem.len() && ids.len() < ntax {
+            let mut sp = rem[idx].splitn(2, char::is_whitespace);
+            let id = sp.next().unwrap_or("seq").trim().to_string();
+            let body = sp.next().unwrap_or("");
+            let mut buf: Vec<u8> = body.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+            idx += 1;
+            while buf.len() < nchar && idx < rem.len() {
+                let cont: Vec<u8> = rem[idx]
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .collect();
+                buf.extend_from_slice(&cont);
+                idx += 1;
+            }
+            ids.push(id);
+            seqs.push(buf);
         }
-        idx += 1;
+    } else {
+        // Standard interleaved or single-line sequential PHYLIP
+        let mut idx = 0usize;
+        while idx < rem.len() && ids.len() < ntax {
+            let mut sp = rem[idx].splitn(2, char::is_whitespace);
+            let id = sp.next().unwrap_or("seq").trim().to_string();
+            let body = sp.next().unwrap_or("");
+            let buf: Vec<u8> = body.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+            idx += 1;
+            ids.push(id);
+            seqs.push(buf);
+        }
+        let mut t = 0usize;
+        while idx < rem.len() {
+            let cleaned: Vec<u8> = rem[idx]
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
+            if !cleaned.is_empty() && !ids.is_empty() {
+                seqs[t % ids.len()].extend_from_slice(&cleaned);
+                t += 1;
+            }
+            idx += 1;
+        }
     }
 
     let mut raw_seqs = Vec::with_capacity(ids.len());
@@ -832,7 +946,7 @@ fn parse_fasta_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
                 let raw_bytes = cur_aligned
                     .iter()
                     .copied()
-                    .filter(|&b| b != b'-' && b != b'.' && !b.is_ascii_whitespace())
+                    .filter(|&b| b != b'-' && b != b'.' && b != b'?' && !b.is_ascii_whitespace())
                     .collect();
                 raw_seqs.push(RawSeq { id: id.clone(), raw_bytes });
                 aligned_seqs.push((id, std::mem::take(&mut cur_aligned)));
@@ -851,7 +965,7 @@ fn parse_fasta_str(input: &str) -> (Vec<RawSeq>, Vec<(String, Vec<u8>)>) {
         let raw_bytes = cur_aligned
             .iter()
             .copied()
-            .filter(|&b| b != b'-' && b != b'.' && !b.is_ascii_whitespace())
+            .filter(|&b| b != b'-' && b != b'.' && b != b'?' && !b.is_ascii_whitespace())
             .collect();
         raw_seqs.push(RawSeq { id: id.clone(), raw_bytes });
         aligned_seqs.push((id, cur_aligned));
@@ -962,8 +1076,12 @@ pub fn extract_reference_homologous_pairs(
     for col in 0..n_cols {
         let slice_a = &aln_a[col * step_bytes..(col + 1) * step_bytes];
         let slice_b = &aln_b[col * step_bytes..(col + 1) * step_bytes];
-        let has_a = slice_a.iter().all(|&b| b != b'-' && b != b'.' && b != b'?');
-        let has_b = slice_b.iter().all(|&b| b != b'-' && b != b'.' && b != b'?');
+        let has_a = slice_a
+            .iter()
+            .all(|&b| b != b'-' && b != b'.' && b != b'?' && b != b'*');
+        let has_b = slice_b
+            .iter()
+            .all(|&b| b != b'-' && b != b'.' && b != b'?' && b != b'*');
         if has_a && has_b {
             pairs.push((idx_a, idx_b));
         }

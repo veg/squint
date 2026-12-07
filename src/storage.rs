@@ -644,7 +644,8 @@ impl HierarchicalArchive {
                 newick_tree: comp.newick_tree.clone(),
                 root_node_id: comp.root_node_id,
                 tree_nodes: comp.tree_nodes.clone(),
-                unaligned_seqs,
+                unaligned_seqs: unaligned_seqs.clone(),
+                orig_input_seqs: unaligned_seqs,
                 num_columns: comp.num_columns,
                 num_global_fine_cols: comp.num_global_fine_cols,
                 num_clade_local_cols: comp.num_clade_local_cols,
@@ -659,6 +660,7 @@ impl HierarchicalArchive {
         CohortHomologyLedger {
             mode: self.mode,
             mito_tga_trp: self.mito_tga_trp,
+            genetic_code_id: if self.mito_tga_trp { 4 } else { 1 },
             num_sequences: self.seqs.len(),
             raw_null_cohort_nats: self.raw_null_cohort_nats,
             provenance_cohort_nats: self.provenance_cohort_nats,
@@ -1621,6 +1623,8 @@ pub fn read_hnex_str(text: &str) -> Result<HierarchicalArchive, String> {
                     macro_biophys_gain_nats: req_parse(&kv, "gain")?,
                     delta_hydropathy: req_parse(&kv, "d_hydro")?,
                     delta_charge: req_parse(&kv, "d_chg")?,
+                    delta_gc: None,
+                    delta_purine: None,
                 });
             }
             "FS" => {
@@ -1634,6 +1638,8 @@ pub fn read_hnex_str(text: &str) -> Result<HierarchicalArchive, String> {
                     nt_pos: req_parse(&kv, "nt_pos")?,
                     phase_shift: req_parse(&kv, "shift")?,
                     mdl_gain_nats: req_parse(&kv, "gain")?,
+                    edit_kind: String::new(),
+                    orig_bases: String::new(),
                 });
             }
             other => return Err(format!("Unknown HOMOLOGY statement '{other}'")),
@@ -2081,6 +2087,8 @@ fn load_hdb_component(
             macro_biophys_gain_nats: st_hb.col_f64(11),
             delta_hydropathy: st_hb.col_f64(12),
             delta_charge: st_hb.col_f64(13),
+            delta_gc: None,
+            delta_purine: None,
         });
     }
 
@@ -2096,6 +2104,8 @@ fn load_hdb_component(
             nt_pos: st_fs.col_usize(2)?,
             phase_shift: st_fs.col_usize(3)? as u8,
             mdl_gain_nats: st_fs.col_f64(4),
+            edit_kind: String::new(),
+            orig_bases: String::new(),
         });
     }
 

@@ -6,11 +6,48 @@ use crate::mdl::{exchangeable_dirichlet_frac_ln_prob, logsumexp_slice};
 /// Precomputed alignment-free biophysical & genetic-code primitives for the 20 amino acids
 /// (`ACDEFGHIKLMNPQRSTVWY`) and nucleotide column Dirichlet mixture urns.
 struct IntrinsicAaPhysics {
-    z: [[f64; 5]; 20],
     mut_acc: [[f64; 20]; 20],
     psi: [[f64; 20]; 8],
     col_urns_aa: [[f64; 20]; 9],
     col_urns_dna: [[f64; 4]; 5],
+}
+
+fn compute_mut_acc(gc: &GeneticCode) -> [[f64; 20]; 20] {
+    let mut mut_acc = [[0.0f64; 20]; 20];
+    for a in 0..20 {
+        let senses_a = &gc.aa_to_senses[a];
+        for b in 0..20 {
+            if a == b {
+                continue;
+            }
+            let senses_b = &gc.aa_to_senses[b];
+            let mut best_w = 0.0f64;
+            let mut tot_w = 0.0f64;
+            for &c1 in senses_a {
+                let c1 = c1 as usize;
+                for &c2 in senses_b {
+                    let c2 = c2 as usize;
+                    let diffs = gc.nt_diffs[c1][c2];
+                    let w = if diffs == 1 && gc.is_single_transition[c1][c2] {
+                        2.0
+                    } else if diffs == 1 {
+                        1.0
+                    } else if diffs == 2 {
+                        0.25
+                    } else {
+                        0.06
+                    };
+                    if w > best_w {
+                        best_w = w;
+                    }
+                    tot_w += w;
+                }
+            }
+            let n_pairs = (senses_a.len() * senses_b.len()).max(1) as f64;
+            mut_acc[a][b] = 0.5 * best_w + 0.5 * (tot_w / n_pairs);
+        }
+    }
+    mut_acc
 }
 
 fn aa_physics() -> &'static IntrinsicAaPhysics {
@@ -36,40 +73,7 @@ fn aa_physics() -> &'static IntrinsicAaPhysics {
         }
 
         // 2. Combinatorial 64-codon genetic-code mutational accessibility
-        let mut mut_acc = [[0.0f64; 20]; 20];
-        for a in 0..20 {
-            let senses_a = &gc_std.aa_to_senses[a];
-            for b in 0..20 {
-                if a == b {
-                    continue;
-                }
-                let senses_b = &gc_std.aa_to_senses[b];
-                let mut best_w = 0.0f64;
-                let mut tot_w = 0.0f64;
-                for &c1 in senses_a {
-                    let c1 = c1 as usize;
-                    for &c2 in senses_b {
-                        let c2 = c2 as usize;
-                        let diffs = gc_std.nt_diffs[c1][c2];
-                        let w = if diffs == 1 && gc_std.is_single_transition[c1][c2] {
-                            2.0
-                        } else if diffs == 1 {
-                            1.0
-                        } else if diffs == 2 {
-                            0.25
-                        } else {
-                            0.06
-                        };
-                        if w > best_w {
-                            best_w = w;
-                        }
-                        tot_w += w;
-                    }
-                }
-                let n_pairs = (senses_a.len() * senses_b.len()).max(1) as f64;
-                mut_acc[a][b] = 0.5 * best_w + 0.5 * (tot_w / n_pairs);
-            }
-        }
+        let mut_acc = compute_mut_acc(&gc_std);
 
         // 3. Eight Partition-of-Unity Biophysical Site-Niche Memberships (sum_m psi[m][a] == 1.0)
         let mut psi = [[0.0f64; 20]; 8];
@@ -128,7 +132,6 @@ fn aa_physics() -> &'static IntrinsicAaPhysics {
         ];
 
         IntrinsicAaPhysics {
-            z,
             mut_acc,
             psi,
             col_urns_aa,
@@ -173,7 +176,8 @@ pub fn matrix_exp_stochastic(q: &[f64], dim: usize, t: f64) -> Vec<f64> {
         return id;
     }
 
-    // Determine scaling power 2^s so ||Q * t / 2^s||_inf <= 0.25
+    // Determine scaling power 2^s so ||Q * t / 2^s||_inf <= 0.25.
+    // For a rate matrix Q with rows summing to 0, ||Q||_inf = 2 * max_i(-q_ii).
     let mut max_diag = 0.0f64;
     for i in 0..dim {
         let d = -q[i * dim + i];
@@ -181,7 +185,14 @@ pub fn matrix_exp_stochastic(q: &[f64], dim: usize, t: f64) -> Vec<f64> {
             max_diag = d;
         }
     }
-    let norm = max_diag * t;
+    // Guard against astronomically large t * ||Q||_inf (which would exceed 2^30 scaling steps):
+    // clamp effective scaling argument at 1e5 (fully equilibrated to stationary precision).
+    let t_eff = if max_diag > 0.0 && 2.0 * max_diag * t > 1e5 {
+        1e5 / (2.0 * max_diag)
+    } else {
+        t
+    };
+    let norm = 2.0 * max_diag * t_eff;
     let mut s = 0u32;
     let mut scaled = norm;
     while scaled > 0.25 && s < 30 {
@@ -190,10 +201,10 @@ pub fn matrix_exp_stochastic(q: &[f64], dim: usize, t: f64) -> Vec<f64> {
     }
     let scale = 1.0 / ((1u64 << s) as f64);
 
-    // M = Q * (t * scale)
+    // M = Q * (t_eff * scale)
     let mut m = vec![0.0; dim * dim];
     for idx in 0..(dim * dim) {
-        m[idx] = q[idx] * t * scale;
+        m[idx] = q[idx] * t_eff * scale;
     }
 
     // 12-term Taylor series: res = I + M + M^2/2! + ... + M^12/12!
@@ -260,13 +271,13 @@ pub fn matrix_exp_stochastic(q: &[f64], dim: usize, t: f64) -> Vec<f64> {
     res
 }
 
-/// Build Partition-of-Unity Biophysical Niche + Genetic-Code Mutational Accessibility +
-/// Structural Turnover 20x20 transition matrix P_AA(b | a; t_aa, pi_target), normalized so
-/// Precomputed 8 biophysical amino-acid niche generators:
-/// `(niche_weights, niche_pis, niche_q_mats, total_flux)`.
+/// Precomputed 8 biophysical amino-acid niche generators using partition-of-unity memberships,
+/// genetic-code mutational accessibility `mut_acc`, and structural turnover flux:
+/// returns `(niche_weights, niche_pis, niche_q_mats, total_flux)`.
 /// Each generator `Q_m` satisfies detailed balance wrt `niche_pis[m]` and has flux `NICHE_RATES[m]`.
-pub fn build_mechanistic_aa_niche_generators(
+pub fn build_mechanistic_aa_niche_generators_with_mut_acc(
     pi_target: &[f64],
+    mut_acc: &[[f64; 20]; 20],
 ) -> ([f64; 8], [[f64; 20]; 8], [[f64; 400]; 8], f64) {
     assert_eq!(pi_target.len(), 20);
     let phys = aa_physics();
@@ -300,7 +311,7 @@ pub fn build_mechanistic_aa_niche_generators(
                     } else {
                         1.0
                     };
-                    let rate = phys.mut_acc[a][b] * cov_pen * pi_m[b];
+                    let rate = mut_acc[a][b] * cov_pen * pi_m[b];
                     q_m[a * 20 + b] = rate;
                     rsum += rate;
                 }
@@ -322,15 +333,25 @@ pub fn build_mechanistic_aa_niche_generators(
     (w_ms, pi_ms, q_mats, tot_flux)
 }
 
+pub fn build_mechanistic_aa_niche_generators(
+    pi_target: &[f64],
+) -> ([f64; 8], [[f64; 20]; 8], [[f64; 400]; 8], f64) {
+    build_mechanistic_aa_niche_generators_with_mut_acc(pi_target, &aa_physics().mut_acc)
+}
+
 /// Expose per-amino-acid niche membership weights `psi[m][a]` for reversible ASR.
 pub fn aa_niche_memberships() -> [[f64; 20]; 8] {
     aa_physics().psi
 }
 
 /// Build continuous-time mechanistic biophysical 20x20 Amino Acid substitution matrix P(b | a; t_aa, pi_target)
-/// combining 8 site-niche rate generators with finite niche-turnover relaxation (no empirical LG08/BLOSUM).
-/// average substitution rate wrt pi_target is 1.0 before applying t_aa.
-pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
+/// combining 8 site-niche rate generators with finite niche-turnover relaxation (no empirical substitution tables).
+/// Average substitution rate wrt pi_target is 1.0 before applying t_aa.
+pub fn build_mechanistic_aa_matrix_for_gc(
+    t_aa: f64,
+    pi_target: &[f64],
+    gc: Option<&GeneticCode>,
+) -> [f64; 400] {
     assert_eq!(pi_target.len(), 20);
     if t_aa <= 0.0 {
         let mut eye = [0.0f64; 400];
@@ -342,7 +363,12 @@ pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
 
     let phys = aa_physics();
     const GAMMA_TURNOVER: f64 = 0.30;
-    let (_w_ms, _pi_ms, q_mats, tot_flux) = build_mechanistic_aa_niche_generators(pi_target);
+    let custom_mut_acc = gc
+        .filter(|g| g.table_id != 1 && g.table_id != 11)
+        .map(compute_mut_acc);
+    let mut_acc_ref = custom_mut_acc.as_ref().unwrap_or(&phys.mut_acc);
+    let (_w_ms, _pi_ms, q_mats, tot_flux) =
+        build_mechanistic_aa_niche_generators_with_mut_acc(pi_target, mut_acc_ref);
     let tau = t_aa / tot_flux.max(1e-12);
     let surv = (-GAMMA_TURNOVER * tau).exp();
 
@@ -372,6 +398,10 @@ pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
         }
     }
     p_out
+}
+
+pub fn build_mechanistic_aa_matrix(t_aa: f64, pi_target: &[f64]) -> [f64; 400] {
+    build_mechanistic_aa_matrix_for_gc(t_aa, pi_target, None)
 }
 
 /// Build unit-rate reversible 4x4 nucleotide generator Q_NT with transition/transversion ratio 2.0.
@@ -502,12 +532,12 @@ pub fn build_telescoping_codon_matrix(
         }
     }
 
-    // 2. AA transition matrix via mechanistic biophysical Markov kernel
-    let p_aa = build_mechanistic_aa_matrix(t_aa, &pi_aa);
+    // 2. AA transition matrix via mechanistic biophysical Markov kernel (honoring active genetic code)
+    let p_aa = build_mechanistic_aa_matrix_for_gc(t_aa, &pi_aa, Some(gc));
 
     // 3. Within-AA synonymous continuous-time generators Q_syn^(aa) for each degenerate AA
     let kappa = 2.0; // Purine/pyrimidine ring-conservation bias on synonymous sites
-    let mut p_syn_same_aa = vec![[0.0f64; 6]; n_sense]; // p_syn_same_aa[c1][idx_in_aa]
+    let mut p_syn_same_aa = vec![[0.0f64; 8]; n_sense]; // supports up to 8-fold degenerate AAs (e.g. invertebrate mito Ser)
     for aa in 0..20 {
         let senses = &gc.aa_to_senses[aa];
         let deg = senses.len();
@@ -557,31 +587,44 @@ pub fn build_telescoping_codon_matrix(
         }
     }
 
-    // 4. Assemble full n_sense x n_sense matrix
+    // 4. Assemble full n_sense x n_sense matrix with exact Sinkhorn-balanced non-synonymous
+    // couplings so row-stochasticity, detailed balance pi_cod(c1)*P(c2|c1) == pi_cod(c2)*P(c1|c2),
+    // stationarity pi_cod * P == pi_cod, and exact AA marginals hold simultaneously at all t_syn.
     let mut p_codon = vec![0.0f64; n_sense * n_sense];
     let retention = (-t_syn).exp(); // Genetic-code silent-position memory on non-synonymous steps
-    for c1 in 0..n_sense {
-        let a1 = gc.sense_to_aa[c1] as usize;
-        for a2 in 0..20 {
-            let prob_aa = p_aa[a1 * 20 + a2];
+
+    // Diagonal AA blocks (a1 == a2): already reversible wrt pi_syn_cond within each AA
+    for a1 in 0..20 {
+        let prob_same = p_aa[a1 * 20 + a1];
+        let senses_1 = &gc.aa_to_senses[a1];
+        for &c1 in senses_1 {
+            let c1u = c1 as usize;
+            for (j, &c2) in senses_1.iter().enumerate() {
+                p_codon[c1u * n_sense + (c2 as usize)] = prob_same * p_syn_same_aa[c1u][j];
+            }
+        }
+    }
+
+    // Off-diagonal AA block pairs (a1 < a2): iterative Sinkhorn-Knopp scaling (<=32 iters, tol 1e-14)
+    // on <=8x8 positive symmetric kernel.
+    for a1 in 0..20 {
+        let senses_1 = &gc.aa_to_senses[a1];
+        let d1 = senses_1.len();
+        for a2 in (a1 + 1)..20 {
             let senses_2 = &gc.aa_to_senses[a2];
-            if a1 == a2 {
+            let d2 = senses_2.len();
+            let p_12 = p_aa[a1 * 20 + a2];
+            let p_21 = p_aa[a2 * 20 + a1];
+
+            let mut k_mat = [[0.0f64; 8]; 8];
+            for (i, &c1) in senses_1.iter().enumerate() {
+                let c1u = c1 as usize;
                 for (j, &c2) in senses_2.iter().enumerate() {
-                    p_codon[c1 * n_sense + (c2 as usize)] = prob_aa * p_syn_same_aa[c1][j];
-                }
-            } else if senses_2.len() == 1 {
-                p_codon[c1 * n_sense + (senses_2[0] as usize)] = prob_aa;
-            } else {
-                // Weight target codons of a2 by nucleotide proximity at finite t_syn,
-                // decaying smoothly to pi_syn_cond(c2 | a2) as t_syn -> inf!
-                let mut weights = [0.0f64; 6];
-                let mut w_sum = 0.0;
-                for (j, &c2) in senses_2.iter().enumerate() {
-                    let cj = c2 as usize;
-                    let diffs = gc.nt_diffs[c1][cj];
+                    let c2u = c2 as usize;
+                    let diffs = gc.nt_diffs[c1u][c2u];
                     let step_favor = match diffs {
                         1 => {
-                            if gc.is_single_transition[c1][cj] {
+                            if gc.is_single_transition[c1u][c2u] {
                                 4.0
                             } else {
                                 1.8
@@ -590,92 +633,70 @@ pub fn build_telescoping_codon_matrix(
                         2 => 0.4,
                         _ => 0.1,
                     };
-                    let tilted = pi_syn_cond[cj] * (1.0 + retention * (step_favor - 1.0));
-                    weights[j] = tilted.max(1e-12);
-                    w_sum += weights[j];
+                    let val = (1.0 + retention * (step_favor - 1.0)).max(1e-12);
+                    k_mat[i][j] = pi_syn_cond[c1u] * pi_syn_cond[c2u] * val;
                 }
+            }
+
+            let mut u = [1.0f64; 8];
+            let mut v = [1.0f64; 8];
+            for _ in 0..32 {
+                let mut max_err = 0.0f64;
+                for i in 0..d1 {
+                    let target_r = pi_syn_cond[senses_1[i] as usize];
+                    let mut s = 0.0;
+                    for j in 0..d2 {
+                        s += k_mat[i][j] * v[j];
+                    }
+                    let u_new = if s > 0.0 { target_r / s } else { 0.0 };
+                    let err = (u_new - u[i]).abs() / u_new.max(1e-15);
+                    if err > max_err {
+                        max_err = err;
+                    }
+                    u[i] = u_new;
+                }
+                for j in 0..d2 {
+                    let target_c = pi_syn_cond[senses_2[j] as usize];
+                    let mut s = 0.0;
+                    for i in 0..d1 {
+                        s += k_mat[i][j] * u[i];
+                    }
+                    let v_new = if s > 0.0 { target_c / s } else { 0.0 };
+                    let err = (v_new - v[j]).abs() / v_new.max(1e-15);
+                    if err > max_err {
+                        max_err = err;
+                    }
+                    v[j] = v_new;
+                }
+                if max_err < 1e-14 {
+                    break;
+                }
+            }
+
+            for (i, &c1) in senses_1.iter().enumerate() {
+                let c1u = c1 as usize;
+                let pi1 = pi_syn_cond[c1u].max(1e-300);
                 for (j, &c2) in senses_2.iter().enumerate() {
-                    p_codon[c1 * n_sense + (c2 as usize)] = prob_aa * (weights[j] / w_sum);
+                    let c2u = c2 as usize;
+                    let pi2 = pi_syn_cond[c2u].max(1e-300);
+                    let b_ij = u[i] * k_mat[i][j] * v[j];
+                    p_codon[c1u * n_sense + c2u] = p_12 * (b_ij / pi1);
+                    p_codon[c2u * n_sense + c1u] = p_21 * (b_ij / pi2);
                 }
             }
         }
-        // Final row renormalization to machine epsilon
+    }
+
+    // Final row renormalization to machine epsilon
+    for c1 in 0..n_sense {
         let row = &mut p_codon[c1 * n_sense..(c1 + 1) * n_sense];
         let rsum: f64 = row.iter().sum();
-        for v in row.iter_mut() {
-            *v /= rsum;
+        if rsum > 0.0 {
+            for v in row.iter_mut() {
+                *v /= rsum;
+            }
         }
     }
 
     p_codon
-}
-
-/// Number of latent biophysical attractor channels in Coarse Homology Bubbles (`B(0..5)`).
-pub const NUM_BUBBLE_ATTRACTORS: usize = 5;
-
-/// Build 5 Kraft-normalized biophysical attractor distributions over alphabet K (tilts of target `pi_base`):
-/// 0: Hydrophobic / Aliphatic-Aromatic core-like segment
-/// 1: Polar / Ser-Thr-Asn-Gln glycosylation/mucin-like loop
-/// 2: Basic / Positively charged (KRH) tail/NLS
-/// 3: Acidic / Negatively charged (DE) transactivation/IDR loop
-/// 4: Proline/Glycine-rich flexible disordered linker
-pub fn build_coarse_bubble_attractors(
-    mode: SeqMode,
-    pi_base: &[f64],
-    gc: &GeneticCode,
-) -> Vec<Vec<f64>> {
-    let k_alpha = pi_base.len();
-    if mode.is_dna_alphabet() {
-        // For non-coding DNA: AT-rich, GC-rich, Purine-rich, Pyrimidine-rich, Neutral
-        let tilts: [[f64; 4]; 5] = [
-            [2.2, 0.5, 0.5, 2.2], // AT-rich enhancer/promoter bubble
-            [0.5, 2.2, 2.2, 0.5], // GC-rich CpG bubble
-            [2.0, 0.6, 2.0, 0.6], // Purine-rich
-            [0.6, 2.0, 0.6, 2.0], // Pyrimidine-rich
-            [1.0, 1.0, 1.0, 1.0], // Neutral composition
-        ];
-        return tilts
-            .iter()
-            .map(|t| {
-                let mut v: Vec<f64> = (0..4).map(|b| (pi_base[b] * t[b]).max(1e-9)).collect();
-                let s: f64 = v.iter().sum();
-                for x in &mut v {
-                    *x /= s;
-                }
-                v
-            })
-            .collect();
-    }
-
-    let phys = aa_physics();
-    let mut attractors = Vec::with_capacity(NUM_BUBBLE_ATTRACTORS);
-    for attr_idx in 0..NUM_BUBBLE_ATTRACTORS {
-        let mut dist = vec![0.0f64; k_alpha];
-        for tok in 0..k_alpha {
-            let aa = match mode {
-                SeqMode::Protein => tok,
-                SeqMode::Codon => gc.sense_to_aa[tok] as usize,
-                SeqMode::Dna | SeqMode::Hybrid => unreachable!(),
-            };
-            let z_a = phys.z[aa];
-            let chg = AA_INTRINSIC_PROPS[aa][3];
-            let abs_chg = chg.abs();
-            let is_pg: f64 = if aa == 12 || aa == 5 { 1.0 } else { 0.0 };
-            let mult = match attr_idx {
-                0 => (0.9 * z_a[0] + 0.5 * z_a[4]).exp(),
-                1 => (0.9 * z_a[1] - 1.2 * abs_chg).exp(),
-                2 => (1.5 * chg.max(0.0)).exp(),
-                3 => (1.6 * (-chg).max(0.0)).exp(),
-                4 => (1.3 * is_pg).exp(),
-                _ => 1.0,
-            };
-            dist[tok] = (pi_base[tok] * mult).max(1e-12);
-        }
-        let s: f64 = dist.iter().sum();
-        for x in &mut dist {
-            *x /= s;
-        }
-        attractors.push(dist);
-    }
-    attractors
 }

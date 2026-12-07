@@ -2,7 +2,7 @@
 
 > **Zero-Install Option:** Want to explore every dataset in this tutorial interactively in your browser without installing anything? Open the **[SQUINT WebAssembly Workbench](https://veg.github.io/squint/)** or follow the matching **[Interactive Web Tutorial](https://veg.github.io/squint/tutorial.html)**.
 
-SQUINT (*Scale-Quotiented Unaligned-Interval Network Transducer*) aligns **DNA**, **protein**, **codon**, and **hybrid exon–intron** sequences from first principles using Minimum Description Length (MDL) coding — with **no empirical substitution matrices** (`BLOSUM`, `LG08`, `PAM`) and **no forced alignment across non-homologous regions**.
+SQUINT (*Scale-Quotiented Unaligned-Interval Network Transducer*) aligns **DNA**, **protein**, **codon**, and **hybrid coding/non-coding (`codon+DNA`)** sequences from first principles using Minimum Description Length (MDL) coding — with **no empirical substitution matrices** (`BLOSUM`, `LG08`, `PAM`) and **no forced alignment across non-homologous regions**.
 
 If you already use `MAFFT`, `MUSCLE`, `Clustal Omega`, or `PRANK`, you can drop SQUINT directly into existing pipelines to generate standard flat **FASTA** alignments **or** preserve SQUINT's richer provenance in `.hnex` / `.hdb` archives for clade-specific selection scans and non-positional analyses of divergent regions.
 
@@ -42,7 +42,7 @@ Instead of forcing unalignable positions into arbitrary gap patterns, SQUINT lab
 
 ## 2. Setup & Choosing Your Output Format
 
-Build the native CLI from the repository root (takes a few seconds; requires Rust 1.75+ and system `libsqlite3`):
+Build the native CLI from the repository root (takes a few seconds; requires Rust 1.78+ and system `libsqlite3`):
 
 ```bash
 git clone https://github.com/veg/squint.git
@@ -93,7 +93,7 @@ If your goal is simply a high-accuracy flat FASTA alignment, SQUINT works like a
   --hdb tutorial_runs/cd2.hdb
 ```
 
-*(For unsplit eukaryotic genes containing both exons and introns, `--mode hybrid` jointly optimizes exon reading frames and non-coding intronic blocks.)*
+*(For mixed sequences containing both coding and non-coding stretches, `--mode hybrid` runs a joint 8-state codon/nucleotide switching transducer that tracks per-column coding posteriors without assuming GT–AG splice signals.)*
 
 ### Exporting a Universal Gap-Clean Core (Replacing `trimAl` / `Gblocks`)
 
@@ -108,11 +108,11 @@ Many phylogenetic pipelines trim poorly aligned tails and clade-specific regions
 Verified output:
 
 ```text
-[squint subset] tutorial_runs/cd2.hdb -> tutorial_runs/cd2_core.fa (seqs=10, components=1, cols=179)
+[squint subset] tutorial_runs/cd2.hdb -> tutorial_runs/cd2_core.fa (seqs=10, components=1, cols=181)
 ```
 
-- `tutorial_runs/cd2.fa` has **232 codon columns** (`696 nt`).
-- `tutorial_runs/cd2_core.fa` keeps strictly the **179 `GlobalFine` core codons** (`537 nt`), dropping all 20 clade-restricted and 33 lineage-private columns cleanly.
+- `tutorial_runs/cd2.fa` has **237 codon columns** (`711 nt`).
+- `tutorial_runs/cd2_core.fa` keeps strictly the **181 `GlobalFine` core codons** (`543 nt`), dropping all 17 clade-restricted and 39 lineage-private columns cleanly.
 
 ### Handling Multi-Component Outputs (`K > 1` Decoy Abstention)
 
@@ -128,7 +128,7 @@ Conventional aligners force unrelated sequences into one broken FASTA. SQUINT sp
 Observed summary:
 
 ```text
-[squint] N=15 | mode=Codon | time=728.9 ms | L0=17812.0 nats -> L_prov=11063.9 nats (saved +6748.1 nats, 37.9%) | components=7
+[squint] N=15 | mode=Codon | time=728.9 ms | L0=17812.0 nats -> L_prov=11905.9 nats (saved +5906.1 nats, 33.2%) | components=7
   Component #0 (3 seqs): cols=293 [GlobalFine=293, CladeLocal=0, Private=0] | mean_P_core=1.0000 | horizons=0 | frameshifts=0
   Component #1 (3 seqs): cols=144 [GlobalFine=144, CladeLocal=0, Private=0] | mean_P_core=0.9999 | horizons=0 | frameshifts=0
   ...
@@ -177,8 +177,8 @@ Now `family0.fa` is a clean 3-sequence, 293-codon flat FASTA (`>KPC_CAV1016`, `>
    Output summary:
 
    ```text
-   [squint] N=10 | mode=Codon | time=133.2 ms | L0=7488.5 nats -> L_prov=4145.0 nats (saved +3343.5 nats, 44.6%) | components=1
-     Component #0 (10 seqs): cols=232 [GlobalFine=179, CladeLocal=20, Private=33] | mean_P_core=0.9311 | horizons=3 | frameshifts=0
+   [squint] N=10 | mode=Codon | time=133.2 ms | L0=7488.5 nats -> L_prov=4158.5 nats (saved +3330.0 nats, 44.5%) | components=1
+     Component #0 (10 seqs): cols=237 [GlobalFine=181, CladeLocal=17, Private=39] | mean_P_core=0.9287 | horizons=3 | frameshifts=0
    ```
 
 2. **Frameshift-containing CDS (`kringle_frameshift.fa`):**
@@ -195,11 +195,11 @@ Now `family0.fa` is a clean 3-sequence, 293-codon flat FASTA (`>KPC_CAV1016`, `>
    Output log:
 
    ```text
-   [squint] N=5 | mode=Codon | time=21.9 ms | L0=1689.2 nats -> L_prov=1473.2 nats (saved +216.0 nats, 12.8%) | components=1
-     Component #0 (5 seqs): cols=107 [GlobalFine=85, CladeLocal=0, Private=22] | mean_P_core=0.9317 | horizons=2 | frameshifts=1
-       -> Coarse Horizon Bubble (step #1): 1x1 clades, 17 vs 14 local cols | class=Hydrophobic(AVILM) | Macro-PRIME=+1.71 nats | dHydro=-0.98 | dCharge=+0.24
-       -> Coarse Horizon Bubble (step #3): 1x2 clades, 14 vs 23 local cols | class=Hydrophobic(AVILM) | Macro-PRIME=+0.14 nats | dHydro=-0.15 | dCharge=+0.21
-       -> Repaired Frameshift in 'fa12_human': nt=105 (~codon 35), phase=+2, gain=+102.0 nats
+   [squint] N=5 | mode=Codon | time=34.1 ms | L0=1688.0 nats -> L_prov=1479.2 nats (saved +208.8 nats, 12.4%) | components=1
+     Component #0 (5 seqs): cols=107 [GlobalFine=82, CladeLocal=2, Private=23] | mean_P_core=0.9347 | horizons=2 | frameshifts=1
+       -> Coarse Horizon Bubble (step #2): 1x1 clades, 16 vs 14 local cols | class=Hydrophobic(AVILM) | Macro-PRIME=+1.69 nats | dHydro=-1.45 | dCharge=+0.18
+       -> Coarse Horizon Bubble (step #3): 1x2 clades, 11 vs 18 local cols | class=Hydrophobic(AVILM) | Macro-PRIME=+1.50 nats | dHydro=-0.49 | dCharge=+0.11
+       -> Repaired Frameshift in 'fa12_human': nt=107 (~codon 35), phase=+1, gain=+98.1 nats
    ```
 
    Notice that `tutorial_runs/kringle.fa` is exported **already frame-restored** (321 nt = 107 in-frame codons), so it drops straight into HyPhy without terminal stop-codon errors.
@@ -221,11 +221,11 @@ Now `family0.fa` is a clean 3-sequence, 293-codon flat FASTA (`>KPC_CAV1016`, `>
    Output summary:
 
    ```text
-   [squint] N=18 | mode=Protein | time=642.2 ms | L0=24264.6 nats -> L_prov=10418.7 nats (saved +13845.9 nats, 57.1%) | components=1
-     Component #0 (18 seqs): cols=1994 [GlobalFine=537, CladeLocal=245, Private=1212] | mean_P_core=0.8460 | horizons=77 | frameshifts=0
+   [squint] N=18 | mode=Protein | time=1086.1 ms | L0=24264.6 nats -> L_prov=10418.7 nats (saved +13845.9 nats, 57.1%) | components=1
+     Component #0 (18 seqs): cols=1993 [GlobalFine=496, CladeLocal=284, Private=1213] | mean_P_core=0.8537 | horizons=78 | frameshifts=0
    ```
 
-   SQUINT anchors the folded RNA-recognition motif (RRM) and zinc-finger (ZnF) domains as `GlobalFine` (`537` columns), while segregating the rapidly churning low-complexity `QGSY`-rich and `RGG`-rich liquid–liquid phase-separation regions into **77 biophysical Horizon Bubbles** tagged `Polar(STNQ)` and `Special(GPC)`.
+   SQUINT anchors the folded RNA-recognition motif (RRM) and zinc-finger (ZnF) domains as `GlobalFine` (`496` columns), while segregating the rapidly churning low-complexity `QGSY`-rich and `RGG`-rich liquid–liquid phase-separation regions into **78 biophysical Horizon Bubbles** tagged `Polar(STNQ)` and `Special(GPC)`.
 
 2. **Detecting a biophysical phase transition (`tetrapod_gjd2_phase_transition.faa`):**
 
@@ -270,7 +270,7 @@ Now `family0.fa` is a clean 3-sequence, 293-codon flat FASTA (`>KPC_CAV1016`, `>
 
 2. **Fast coordinate slicing on indexed `.hdb` archives (`--region`):**
 
-   Using 1-based inclusive sequence coordinates (`<seq_name>:<start>-<end>`), SQUINT uses the SQLite spatial index (`idx_segments_spatial`) to extract homologous slices in milliseconds — and automatically expands windows if your coordinates hit a Horizon Bubble boundary so anchors stay intact:
+   Using 1-based inclusive sequence token coordinates (`<seq_name>:<start>-<end>`, where 1 token = 1 nt in DNA/Hybrid mode, 1 aa in Protein mode, or 1 codon = 3 nt in Codon mode), SQUINT uses the SQLite spatial index (`idx_segments_spatial`) to extract homologous slices in milliseconds — and automatically expands windows if your coordinates hit a Horizon Bubble boundary so anchors stay intact:
 
    ```bash
    ./target/release/squint subset tutorial_runs/lenti.hdb \
@@ -469,8 +469,8 @@ Once extracted with zero alignment distortion, you can feed bubble sequences int
 
 Because SQUINT separates universal cores, clade-restricted modules (`CladeLocalFine`), and unaligned Horizon Bubbles inside every hierarchical archive, **ancestral state reconstruction (ASR) respects the exact same horizon boundaries**:
 
-- Inside **positional cores**, SQUINT runs marginal **Inside–Outside** empirical Bayes ASR (`4`-rate discretized $\Gamma$ under JTT/K2P or the telescoping 61-state codon generator with ML branch lengths & global $\omega$, plus optional external topology via `--tree fixed.nwk`).
-- Outside a **`CladeLocalFine`** module's owning clade (`owner_node_id`), ancestors cleanly abstain (`-`) rather than inventing ancestral residues in lineages where the module was gained later.
+- Inside **positional cores**, SQUINT runs marginal **Inside–Outside** empirical Bayes ASR under empirical-matrix-free rate mixtures: a dyadic `4`-rate $\times$ `8`-niche mechanistic physicochemical model (Protein), a `4`-rate HKY85-like nucleotide model (DNA/Hybrid), or a `4`-rate telescoping sense-codon model (Codon, honoring the NCBI genetic code stored in the archive via alignment-time `--gcode 1|2|4|11`) with ML branch lengths and a synonymous/nonsynonymous scaling ratio (`syn_ratio`), plus optional external topology via `--tree fixed.nwk` and `--no-opt-bl`.
+- Outside a **`CladeLocalFine`** module's owning clade (`owner_node_id`), ancestors cleanly abstain (`.` for protein/DNA or `...` for codon, distinct from in-clade deletion gaps `-` / `---`) rather than inventing ancestral residues in lineages where the module was gained later.
 - Inside **Horizon Bubbles**, where positional homology is unidentifiable, SQUINT outputs **non-positional ancestral compositional profiles** (mean length, Kyte–Doolittle hydropathy, net charge, dominant biophysical class, and $\Delta$-nats gain across each split).
 
 ```bash
@@ -479,16 +479,17 @@ Because SQUINT separates universal cores, clade-restricted modules (`CladeLocalF
   --ancestors \
   --anc-fasta tutorial_runs/cd2.anc.fa \
   --anc-profiles tutorial_runs/cd2.anc.tsv \
-  -j tutorial_runs/cd2.anc.json
+  --anc-json tutorial_runs/cd2.anc.json
 
 # 2. Or reconstruct from any saved .hdb / .hnex archive (optionally pinned to a fixed Newick tree)
 ./target/release/squint ancestors tutorial_runs/cd2.hdb \
   -o tutorial_runs/cd2.anc.fa \
   --profiles tutorial_runs/cd2.anc.tsv \
+  -j tutorial_runs/cd2.anc.json \
   --tree my_species_tree.nwk
 ```
 
-Validated against published experimental evolution benchmarks (`benchmarks/run_experimental_asr_benchmark.py`, `benchmarks/experimental_asr_summary.json`), this yields **97.3–97.6%** protein/codon accuracy on Randall et al. (2016) ancestral `dsRed` libraries (with **98.4–99.1%** 95% credible-set coverage), **99.93%** on Sanson et al. (2002) yeast alcohol dehydrogenase DNA (15/15 nodes), and **98.9–99.45%** on Hillis et al. (1994) T7 experimental bacteriophage evolution.
+Validated against published experimental evolution benchmarks (`benchmarks/run_experimental_asr_benchmark.py`, `benchmarks/experimental_asr_summary.json`), this yields **97.3–97.6%** protein/codon accuracy on Randall et al. (2016) ancestral `dsRed` libraries (with **98.4–99.1%** 95% credible-set coverage), **99.93%** on Sanson et al. (2002) *Trypanosoma cruzi* SSU rDNA (18S) nested-PCR lineages (15/15 nodes), and **98.9–99.45%** on Hillis et al. (1994) T7 experimental bacteriophage evolution.
 
 ---
 
@@ -497,7 +498,7 @@ Validated against published experimental evolution benchmarks (`benchmarks/run_e
 Everything in this tutorial runs natively inside your browser with zero installation at **[https://veg.github.io/squint/](https://veg.github.io/squint/)**:
 
 1. **Launch & Load Data (`⌂ Start`):** Click **⚡ Full Auto Pipeline →** on any curated cohort (CD2 Codon, Kringle Frameshift, Cross-Kingdom Decoy, Vertebrate FUS, GJD2 Phase Transition, TGFB2 Pro-Domain, Lentivirus `vpu`/`vpx`, or whole-genome `.hnex` atlases), upload a local FASTA/NEXUS/PHYLIP/`.hnex` file, paste raw text, or stream via NCBI/ENA/GitHub URL.
-2. **Stage 0 (`QA`):** Inspect sequence lengths, reading-frame stops, reverse-strand detection, and the $M_0$ Fixed-Share complexity baseline.
+2. **Stage 0 (`QA`):** Inspect sequence lengths, reading-frame stops, duplicate screening, and the $M_0$ Fixed-Share complexity baseline.
 3. **Stage 1 (`Components`):** See disconnected components ($K \ge 1$), pairwise MDL compression gains, frameshift surgery events, and the interactive guide tree. Click any internal node to inspect descendant taxa and bubbles merged at that step.
 4. **Stage 2 (`Alignment`):** Pan across the multi-scale alignment canvas color-coded by provenance (`GlobalFine`, `CladeLocalFine`, `LineagePrivate`), toggle column filters (`all` vs `global-core`), inspect per-column posteriors $P_{\text{core}}$, and browse the **Horizon Bubbles** inspector.
 5. **Stage 3 (`Dossier`):** Run the **Surgical Subsetter** directly in WASM (filter by component, clade node, taxon list, coordinate window, or `--scale global-core`) and **Scale-Aware Ancestral Sequences & Profiles** (click **▶ Reconstruct Ancestors (WASM)** to inspect internal-node MAP sequences, uncertain site posteriors, and Horizon Bubble ancestral profiles, and download `.anc.fa`, `.state.tsv`, or `.anc.json`), plus standalone HTML dossiers.
@@ -508,10 +509,11 @@ Everything in this tutorial runs natively inside your browser with zero installa
 
 | Task | Command |
 | :--- | :--- |
-| **Flat FASTA alignment** | `squint input.fa --mode codon\|protein\|dna\|auto -o out.fa` |
+| **Flat FASTA alignment** | `squint input.fa --mode codon\|protein\|dna\|hybrid\|auto -o out.fa` |
 | **Align + save indexed archive + JSON** | `squint input.fa --mode codon -o out.fa --hdb out.hdb --hnex out.hnex -j out.json` |
 | **Inspect components, clades & bubbles** | `squint inspect out.hdb` |
 | **Extract gap-clean universal core** | `squint subset out.hdb --scale global-core -o core.fa` |
+| **List / extract contiguous alignable islands** | `squint islands out.hdb --min-cols 10 --out-dir islands/` (or `--format bed\|tsv\|json\|fasta`) |
 | **Isolate one homology component ($K>1$)** | `squint subset out.hdb --component 0 -o comp0.fa` |
 | **Extract clade-restricted locus (`CladeLocalFine`)** | `squint subset out.hdb --clade N12 -o clade_N12.fa` |
 | **Slice 1-based genomic coordinates** | `squint subset out.hdb --region SeqID:1-300 -o locus.fa` |

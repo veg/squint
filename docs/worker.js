@@ -2,24 +2,20 @@
 import init, { WasmSquint } from './pkg/squint.js';
 
 let engine = null;
-let ready = false;
 let initPromise = null;
 
-function ensureInitialized() {
-  if (ready && engine) return Promise.resolve();
+async function ensureInitialized() {
+  if (engine) return;
   if (!initPromise) {
     initPromise = (async () => {
-      try {
-        await init();
-        engine = new WasmSquint();
-        ready = true;
-      } catch (err) {
-        initPromise = null;
-        throw err;
-      }
-    })();
+      await init();
+      engine = new WasmSquint();
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
   }
-  return initPromise;
+  await initPromise;
 }
 
 self.onmessage = async (ev) => {
@@ -36,11 +32,25 @@ self.onmessage = async (ev) => {
 
     if (type === 'inspect_stage0') {
       const t0 = performance.now();
-      const jsonStr = engine.inspect_stage0(
-        String(msg.inputText || ''),
-        String(msg.mode || 'auto'),
-        Boolean(msg.deduplicate)
-      );
+      const gcode = String(msg.gcode || 'auto').trim() || 'auto';
+      let jsonStr;
+      if (gcode !== 'auto') {
+        if (typeof engine.inspect_stage0_with_gcode !== 'function') {
+          throw new Error('WASM bundle (docs/pkg/) is outdated: inspect_stage0_with_gcode is not exported. Rebuild with wasm-pack.');
+        }
+        jsonStr = engine.inspect_stage0_with_gcode(
+          String(msg.inputText || ''),
+          String(msg.mode || 'auto'),
+          Boolean(msg.deduplicate),
+          gcode
+        );
+      } else {
+        jsonStr = engine.inspect_stage0(
+          String(msg.inputText || ''),
+          String(msg.mode || 'auto'),
+          Boolean(msg.deduplicate)
+        );
+      }
       const wallMs = performance.now() - t0;
       self.postMessage({ id, type: 'stage0_result', jsonStr, wallMs });
       return;
@@ -48,13 +58,52 @@ self.onmessage = async (ev) => {
 
     if (type === 'align_cohort') {
       const t0 = performance.now();
-      const jsonStr = engine.align_cohort(
-        String(msg.inputText || ''),
-        String(msg.mode || 'auto'),
-        Boolean(msg.evalRef)
-      );
+      const gcode = String(msg.gcode || 'auto').trim() || 'auto';
+      let jsonStr;
+      if (gcode !== 'auto') {
+        if (typeof engine.align_cohort_with_gcode !== 'function') {
+          throw new Error('WASM bundle (docs/pkg/) is outdated: align_cohort_with_gcode is not exported. Rebuild with wasm-pack.');
+        }
+        jsonStr = engine.align_cohort_with_gcode(
+          String(msg.inputText || ''),
+          String(msg.mode || 'auto'),
+          Boolean(msg.evalRef),
+          Boolean(msg.deduplicate),
+          gcode
+        );
+      } else if (msg.deduplicate) {
+        if (typeof engine.align_cohort_with_options !== 'function') {
+          throw new Error('WASM bundle (docs/pkg/) is outdated: align_cohort_with_options is not exported. Rebuild with wasm-pack.');
+        }
+        jsonStr = engine.align_cohort_with_options(
+          String(msg.inputText || ''),
+          String(msg.mode || 'auto'),
+          Boolean(msg.evalRef),
+          true
+        );
+      } else {
+        jsonStr = engine.align_cohort(
+          String(msg.inputText || ''),
+          String(msg.mode || 'auto'),
+          Boolean(msg.evalRef)
+        );
+      }
       const wallMs = performance.now() - t0;
       self.postMessage({ id, type: 'align_result', jsonStr, wallMs });
+      return;
+    }
+
+    if (type === 'clear_cache') {
+      if (engine) {
+        try {
+          if (typeof engine.clear_cache === 'function') {
+            engine.clear_cache();
+          }
+          engine.free();
+        } catch (_e) {}
+        engine = new WasmSquint();
+      }
+      self.postMessage({ id, type: 'cleared' });
       return;
     }
 
@@ -94,18 +143,55 @@ self.onmessage = async (ev) => {
 
     if (type === 'reconstruct_ancestors') {
       const t0 = performance.now();
-      const jsonStr = engine.reconstruct_ancestors_cached(
-        Number(msg.compId ?? -1),
-        msg.optimizeBranchLengths !== false
-      );
+      const fixedTree = String(msg.fixedTreeNewick || '').trim();
+      let jsonStr;
+      if (fixedTree) {
+        if (typeof engine.reconstruct_ancestors_with_tree !== 'function') {
+          throw new Error('WASM bundle (docs/pkg/) is outdated: reconstruct_ancestors_with_tree is not exported. Rebuild with wasm-pack.');
+        }
+        jsonStr = engine.reconstruct_ancestors_with_tree(
+          Number(msg.compId ?? -1),
+          msg.optimizeBranchLengths !== false,
+          fixedTree
+        );
+      } else {
+        jsonStr = engine.reconstruct_ancestors_cached(
+          Number(msg.compId ?? -1),
+          msg.optimizeBranchLengths !== false
+        );
+      }
       const wallMs = performance.now() - t0;
       self.postMessage({ id, type: 'ancestors_result', jsonStr, wallMs });
+      return;
+    }
+
+    if (type === 'extract_islands') {
+      const t0 = performance.now();
+      if (typeof engine.extract_islands_cached !== 'function') {
+        throw new Error('WASM bundle (docs/pkg/) is outdated: extract_islands_cached is not exported. Rebuild with wasm-pack.');
+      }
+      const jsonStr = engine.extract_islands_cached(
+        Number(msg.compId ?? -1),
+        Boolean(msg.globalCoreOnly),
+        Number(msg.minCols ?? 1),
+        Number(msg.minTaxa ?? 2),
+        Number(msg.minPcore ?? 0.0),
+        Number(msg.maxGapCols ?? 0)
+      );
+      const wallMs = performance.now() - t0;
+      self.postMessage({ id, type: 'islands_result', jsonStr, wallMs });
       return;
     }
 
     throw new Error(`Unknown worker command: ${type}`);
   } catch (err) {
     const errMsg = (err && err.message) ? err.message : String(err);
-    self.postMessage({ id, type: 'error', error: errMsg });
+    // Recover cleanly if a WASM trap/panic poisoned the wasm-bindgen instance borrow state.
+    const isTrap = (err instanceof WebAssembly.RuntimeError) || /recursive use of an object|unreachable/i.test(errMsg);
+    if (isTrap) {
+      engine = null;
+      initPromise = null;
+    }
+    self.postMessage({ id, type: 'error', error: errMsg, wasmTrap: isTrap });
   }
 };

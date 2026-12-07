@@ -1,10 +1,10 @@
 # SQUINT
 
-**SQUINT** (*Scale-Quotiented Unaligned-Interval Network Transducer*) is a parameter-free, Minimum Description Length (MDL) multi-scale sequence homology and provenance engine written in Rust.
+**SQUINT** (*Scale-Quotiented Unaligned-Interval Network Transducer*) is an empirical-matrix-free, Minimum Description Length (MDL) multi-scale sequence homology and provenance engine written in Rust.
 
 Conventional multiple sequence aligners (`MAFFT`, `MUSCLE`, `Clustal Omega`) force every input cohort into a single global rectangular $N \times L$ character matrix parameterized by empirical substitution matrices (`BLOSUM`, `LG08`, `PAM`). When sequences contain non-homologous decoys, lineage-specific accessory genes, divergent hypervariable loops, rearranged loci, or sequence divergence past the homology horizon, forced rectangular alignment hallucinates false positional homologies rather than abstaining.
 
-SQUINT replaces ad-hoc heuristic scores and empirical lookup matrices with exact Kraft-tight predictive coding over a 5-state finite-state pair transducer and multi-scale hierarchical profile provenance.
+SQUINT replaces empirical lookup matrices with Kraft-tight predictive coding over a 7-state finite-state pair transducer (for pairwise homology and coarse-bubble discovery) and a 5-state multi-scale progressive profile DP.
 
 > **New to SQUINT?** Read the **[Step-by-Step User Tutorial](TUTORIAL.md)** (DNA, Protein, Codon, Flat FASTA workflows, `CladeLocalFine` clade extraction, and `HorizonBubble` analysis), try the **[Interactive Web Tutorial](https://veg.github.io/squint/tutorial.html)**, or launch the zero-install **[Browser WebAssembly Workbench](https://veg.github.io/squint/)**.
 
@@ -13,13 +13,13 @@ SQUINT replaces ad-hoc heuristic scores and empirical lookup matrices with exact
 ## Core Design Principles
 
 1. **Zero Empirical Substitution Matrices**
-   Continuous-time reversible Markov kernels ($P(\tau) = \exp(\tau Q)$) are generated from first principles alone:
+   Reversible first-principles Markov kernels and multi-rate/niche mixtures are generated without empirical substitution tables:
    - **Protein ($K = 20$):** Derived solely from intrinsic amino-acid physicochemical descriptors (volume, hydropathy, polarity, net charge, aromaticity) and single-nucleotide genetic-code mutational accessibility.
    - **Codon ($K = 61$):** Telescoping sense-codon continuous-time model derived from universal genetic-code geometry with zero empirical `ECM`/`ECMrest` tables.
-   - **Nucleotide ($K = 4$):** Parameter-free purine/pyrimidine and GC-aware Markov geometry.
+   - **Nucleotide ($K = 4$):** Empirical-matrix-free purine/pyrimidine (HKY85-like $\kappa$) and GC-aware Markov geometry.
 
 2. **Exact Kraft-Tight MDL & Epistemic Abstention**
-   Pairwise and progressive hypotheses are scored via exact Forward-Backward marginalization across a 5-state transducer (`Match`, `Del`, `Ins`, `UnalignedX`, `UnalignedY`), normalized by the exact unbanded path partition $Z_{\text{path}}(L_X, L_Y)$, and compared against a per-sequence Dirichlet-Multinomial + Fixed-Share tandem-repeat null encoder ($M_0$). Sub-intervals or sequence pairs that fail to achieve net MDL compression ($\Delta L \le 0$ nats) abstain: unrelated cohorts partition into separate connected homology components ($K \ge 1$), and unalignable segments remain unaligned rather than forced into spurious gaps.
+   Pairwise hypotheses are scored via Forward-Backward marginalization across a 7-state pair transducer (`Match`, `Del`, `Ins`, `UnalignedX`, `UnalignedY`, `CoarseBubbleX`, `CoarseBubbleY`), normalized by the exact unbanded path partition $Z_{\text{path}}(L_X, L_Y)$, and compared against a per-sequence Dirichlet-Multinomial + Fixed-Share tandem-repeat null encoder ($M_0$). Sub-intervals or sequence pairs that fail to achieve net MDL compression ($\Delta L \le 0$ nats) abstain: unrelated cohorts partition into separate connected homology components ($K \ge 1$), and unalignable segments remain unaligned rather than forced into spurious gaps.
 
 3. **Multi-Scale Column Provenance & Horizon Bubbles**
    Progressive 5-state profile alignment records the evolutionary scale of every column:
@@ -39,7 +39,7 @@ SQUINT replaces ad-hoc heuristic scores and empirical lookup matrices with exact
 ## Build & Installation
 
 ### Requirements
-- **Rust** `1.75+` (`cargo`, `rustc`)
+- **Rust** `1.78+` (`cargo`, `rustc`)
 - **System SQLite3 shared library** (`libsqlite3` — pre-installed on macOS; `libsqlite3-dev` on Debian/Ubuntu or `sqlite-devel` on RHEL/Fedora)
 
 SQUINT has minimal external Rust dependencies (`serde`, `serde_json`, `rayon`) and binds directly to the platform `libsqlite3` via C FFI for `.hdb` archive I/O.
@@ -60,10 +60,11 @@ The compiled binary is at `./target/release/squint`.
 
 ### Synopsis
 ```text
-squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]
-squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]
+squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb|-] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [-T threads] [--eval-ref]
+squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--no-opt-bl] [--component id] [--scale all|global-core] [-T threads]
 squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>
 squint subset  <in.hnex|in.hdb> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]
+squint islands|blocks <in.hdb|in.hnex|in.fa|in.nex> [-o out.tsv|out.bed|out.json|out.fa|-] [--format tsv|bed|json|fasta] [--out-dir dir] [--scale all|global-core] [--component id] [--min-cols N] [--min-taxa N] [--min-pcore F] [--max-gap-cols N] [--mode auto|codon|protein|dna|hybrid] [--gcode auto|1|2|4|11] [-T threads]
 squint inspect <in.hdb|in.hnex>
 ```
 
@@ -89,7 +90,11 @@ squint inspect <in.hdb|in.hnex>
   --region NC_012920.1:5328-6869 \
   -o cox1_subset.fa
 
-# Convert losslessly between SQLite (.hdb), Hierarchical NEXUS (.hnex), and FASTA (.fa)
+# Detect and extract contiguous alignable islands (TSV/BED/JSON or one aligned FASTA per island)
+./target/release/squint islands cd2.hdb --min-cols 10 --max-gap-cols 2 --out-dir cd2_islands/
+./target/release/squint islands benchmarks/cd2_homolog.fa --format bed -o cd2_islands.bed
+
+# Convert losslessly between SQLite (.hdb) and Hierarchical NEXUS (.hnex), or export flat FASTA (.fa)
 ./target/release/squint convert mixed.hnex -o mixed.hdb
 
 # Reconstruct scale-aware marginal ancestral sequences, site posteriors, and Horizon Bubble profiles
@@ -114,7 +119,7 @@ squint inspect <in.hdb|in.hnex>
 
 ## Empirical Validation & Benchmarks
 
-All benchmark harnesses and machine-readable summaries live under [`benchmarks/`](benchmarks/). All runs use zero empirical matrices (`0` matches for `lg08`, `blosum`, `pam`, or `hky85` across `src/`).
+All benchmark harnesses and machine-readable summaries live under [`benchmarks/`](benchmarks/). All runs use zero empirical substitution tables (`BLOSUM`, `PAM`, `LG08`, `JTT`, `WAG`, or `ECM`; nucleotide modes use an analytical HKY85-like transition/transversion kernel).
 
 ### 1. Epistemic Calibration & Decoy Specificity
 [`benchmarks/run_noncircular_msa_benchmark.py`](benchmarks/run_noncircular_msa_benchmark.py) ([`noncircular_msa_summary.json`](benchmarks/noncircular_msa_summary.json))
@@ -136,14 +141,14 @@ Across 5 generative evolutionary regimes (homogeneous star trees, structured `LG
 - **High-Identity Conserved Suites (29 cohorts)** — [`run_easy_msa_benchmark.py`](benchmarks/run_easy_msa_benchmark.py) ([`easy_msa_summary.json`](benchmarks/easy_msa_summary.json)):
   SQUINT achieves `mean_Pair_Prec = 0.9973`, `mean_Pair_Recall_Q = 0.9920`, `mean_Pair_F1 = 0.9947` in `36.65 s` total (vs `90.54 s` `MAFFT L-INS-i`, `58.80 s` `ClustalO`).
 - **Classic Structural & Frameshifted Suites (513 datasets)** — [`run_standard_msa_benchmarks.py`](benchmarks/run_standard_msa_benchmarks.py) ([`standard_msa_summary.json`](benchmarks/standard_msa_summary.json)):
-  SQUINT achieves the highest pooled core pair precision across every suite:
+  Under strict MDL abstention, SQUINT achieves the highest pooled core pair precision across every suite while trading off recall/F1/TC on highly diverged structural cores (where remote structural homology lacks sequence-only compression signal):
 
-| Suite | Datasets | SQUINT `Prec_core` | MAFFT `Prec_core` | MUSCLE `Prec_core` | ClustalO `Prec_core` |
+| Suite | Datasets | SQUINT `Prec` / `Q` / `F1` / `TC` | MAFFT `Prec` / `Q` / `F1` / `TC` | MUSCLE `Prec` / `Q` / `F1` / `TC` | ClustalO `Prec` / `Q` / `F1` / `TC` |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| `bali3pdb` (protein) | 180 | **0.9823** | 0.9180 | 0.8948 | 0.9029 |
-| `bali3_full` (full-length) | 84 | **0.9976** | 0.9617 | 0.9434 | 0.9489 |
-| `sabre_twi` (twilight) | 108 | **0.9079** | 0.6881 | 0.5912 | 0.6418 |
-| `bali2dnaf` (frameshifted) | 141 | **0.9958** | 0.9134 | 0.8500 | 0.8820 |
+| `bali3pdb` (protein) | 180 | **0.9823** / 0.4948 / 0.6581 / 0.2952 | 0.9180 / **0.8113** / **0.8613** / **0.6003** | 0.8948 / 0.7471 / 0.8143 / 0.5300 | 0.9029 / 0.7637 / 0.8275 / 0.5570 |
+| `bali3_full` (full-length) | 84 | **0.9976** / 0.5352 / 0.6966 / 0.1033 | 0.9617 / **0.9051** / **0.9325** / **0.5104** | 0.9434 / 0.8623 / 0.9010 / 0.3805 | 0.9489 / 0.8793 / 0.9128 / 0.4730 |
+| `sabre_twi` (twilight) | 108 | **0.9079** / 0.0845 / 0.1546 / 0.0400 | 0.6881 / **0.4096** / **0.5135** / **0.2132** | 0.5912 / 0.3339 / 0.4268 / 0.1696 | 0.6418 / 0.3267 / 0.4330 / 0.1810 |
+| `bali2dnaf` (frameshifted) | 141 | **0.9958** / 0.6845 / 0.8113 / 0.4423 | 0.9134 / **0.8351** / **0.8725** / **0.5435** | 0.8500 / 0.7468 / 0.7950 / 0.4179 | 0.8820 / 0.7837 / 0.8300 / 0.4674 |
 
 ### 4. Large-Cohort Scaling ($N = 100\text{--}5{,}000$) & Empirical Frameshift Repair
 [`benchmarks/run_scaling_benchmark.py`](benchmarks/run_scaling_benchmark.py) ([`scaling_benchmark_summary.json`](benchmarks/scaling_benchmark_summary.json))
@@ -162,10 +167,10 @@ Across 5 generative evolutionary regimes (homogeneous star trees, structured `LG
 
 | Cohort | Description | SQUINT Highlight | External Aligner Behavior |
 | :--- | :--- | :--- | :--- |
-| **`C1A`** | 34 HIV-1 Group M pan-subtype genomes (8.6–9.8 kb) | **`12.46 s`**, `Core_Pair_F1 = 0.9970`, `Core_Phase_Conc = 0.9998`, lowest 5'-LTR cross-end error (`0.0054`) | `MAFFT L-INS-i`: `36.32 s`, `10,293 MiB` RSS; `MUSCLE` & `ClustalO` timed out (`>120 s`) |
-| **`C1B`** | 18 primate lentiviruses (HIV-1 / HIV-2 / SIV, 8.9–10.5 kb) | **`10.78 s`**, **0.0%** false alignment on lineage-specific `vpx`/`vpu` (`0/755`, `0/1989`) | `MAFFT L-INS-i`: **94.24%** false `vpx`/`vpu` alignment; `ClustalO`: **94.02%** (`75.26 s`); `MUSCLE` timed out |
-| **`C2B`** | 24 complete RefSeq vertebrate mitogenomes across ~500 Myr (16.2–17.8 kb) | **`31.54 s`** (`2.21x` faster than `MAFFT --auto`), `CDS_Phase_Conc = 0.9998`, Light-strand `ND6_Phase_Conc = 1.0000`, **0.0%** Avian rearranged-`ND6` FDR | `MAFFT --auto`: `69.68 s`, **100.0%** Avian `ND6` FDR, `34,286` spurious Bird–NonBird D-loop pairs; `L-INS-i`, `MUSCLE`, `ClustalO` timed out (`>120 s`) |
-| **`C3`** | Mixed decoy cohort (6 lentiviruses + 6 vertebrate mitogenomes) | **`7.63 s`**, **$K = 2$ components**, **0** viral-vs-mitochondrial cross-pairs (**0.0% FDR**) | `MAFFT --auto`: **45.71%** cross-kingdom FDR (`309,983` false pairs); `ClustalO`: **39.14%** (`237,174`); `L-INS-i` & `MUSCLE` timed out |
+| **`C1A`** | 34 HIV-1 Group M pan-subtype genomes (8.6–9.8 kb) | **`12.46 s`** (`2,746 MiB` RSS), `Core_Pair_F1 = 0.9970`, `Core_Phase_Conc = 0.9998`, lowest 5'-LTR cross-end error (`0.0054`) | `MAFFT --auto`: `2.20 s` (`4,342 MiB` RSS); `MAFFT L-INS-i`: `36.32 s` (`10,293 MiB` RSS); `MUSCLE` & `ClustalO` timed out (`>120 s`) |
+| **`C1B`** | 18 primate lentiviruses (HIV-1 / HIV-2 / SIV, 8.9–10.5 kb) | **`10.78 s`** (`7,173 MiB` RSS), **0.0%** false alignment on lineage-specific `vpx`/`vpu` (`0/755`, `0/1989`) | `MAFFT --auto`: `4.17 s` (`1,561 MiB` RSS); `MAFFT L-INS-i`: `17.63 s` (`10,137 MiB`), **94.24%** false `vpx`/`vpu` alignment; `ClustalO`: **94.02%** (`75.26 s`); `MUSCLE` timed out |
+| **`C2B`** | 24 complete RefSeq vertebrate mitogenomes across ~500 Myr (16.2–17.8 kb) | **`31.54 s`** (`9,248 MiB` RSS, `2.21x` faster than `MAFFT --auto`), `CDS_Phase_Conc = 0.9998`, Light-strand `ND6_Phase_Conc = 1.0000`, **0.0%** Avian rearranged-`ND6` FDR | `MAFFT --auto`: `69.68 s` (`10,786 MiB` RSS), **100.0%** Avian `ND6` FDR, `34,286` spurious Bird–NonBird D-loop pairs; `L-INS-i`, `MUSCLE`, `ClustalO` timed out (`>120 s`) |
+| **`C3`** | Mixed decoy cohort (6 lentiviruses + 6 vertebrate mitogenomes) | **`7.63 s`** (`6,952 MiB` RSS), **$K = 2$ components**, **0** viral-vs-mitochondrial cross-pairs (**0.0% FDR**) | `MAFFT --auto`: `20.48 s` (`5,025 MiB` RSS), **45.71%** cross-kingdom FDR (`309,983` false pairs); `ClustalO`: **39.14%** (`237,174`); `L-INS-i` & `MUSCLE` timed out |
 
 Indexed `squint subset --region` queries on `.hdb` archives complete in **`34.45 ms`** (`C1A` HXB2 `pol-RT`, 34 taxa $\times$ 1,020 cols) and **`55.16 ms`** (`C2B` human `COX1`, 24 taxa $\times$ 1,823 cols).
 
@@ -193,15 +198,16 @@ wasm-pack build --target web --release --no-pack --out-dir docs/pkg
 ├── WEB_APP_UI_UX_SPEC.md       # UI/UX design specification for the browser workbench
 ├── docs/                       # Static GitHub Pages WebAssembly app (index.html, worker.js, pkg/, examples/)
 ├── src/
-│   ├── alphabet.rs             # Protein / sense-codon / DNA alphabets & biophysical tables
+│   ├── alphabet.rs             # Protein / sense-codon / DNA alphabets, genetic codes & biophysical tables
 │   ├── mdl.rs                  # Elias-Rissanen integer codes, KT & Dirichlet-Multinomial encoders
-│   ├── models.rs               # Parameter-free continuous-time Markov kernels & column mixtures
-│   ├── transducer.rs           # 5-state Kraft-tight Forward-Backward, chaining, & frameshift repair
-│   ├── multiseq.rs             # Progressive multi-scale profile aligner, scale labeling & LOO refine
-│   ├── ancestors.rs            # Scale-aware Inside-Outside marginal ASR, ML branch/ω fit & bubble profiles
+│   ├── models.rs               # Empirical-matrix-free continuous-time Markov kernels & column mixtures
+│   ├── transducer.rs           # 7-state Kraft-tight Forward-Backward, chaining, & frameshift repair
+│   ├── hybrid.rs               # Joint coding/non-coding (codon + nucleotide) switching pair transducer & tests
+│   ├── multiseq.rs             # Progressive 5-state profile aligner, scale labeling & LOO refinement
+│   ├── ancestors.rs            # Scale-aware Inside-Outside marginal ASR, ML branch/syn_ratio fit & bubble profiles
 │   ├── storage.rs              # .hnex / .hdb (libsqlite3 FFI) / FASTA archives & indexed subsetting
-│   ├── lib.rs                  # Public library exports, WASM bindings & 42 unit/integration tests
-│   └── main.rs                 # CLI entrypoint (align, ancestors, convert, subset, inspect)
+│   ├── lib.rs                  # Public library exports, WASM bindings & unit/integration test suite
+│   └── main.rs                 # CLI entrypoint (align, ancestors, convert, subset, islands|blocks, inspect)
 └── benchmarks/                 # Self-contained benchmark harnesses, fixtures, CSV/JSON summaries, plots
 ```
 

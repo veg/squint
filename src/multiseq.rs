@@ -15,8 +15,8 @@ use crate::alphabet::{
 use crate::mdl::{exchangeable_dirichlet_seq_ln_prob, mdl_gain_to_prob};
 use crate::models::column_niche_mixture_ln_prob;
 use crate::transducer::{
-    attempt_frameshift_repair_with_margin, evaluate_pair_homology,
-    evaluate_pair_homology_prepared, get_global_regime_tables, populate_pair_posteriors_prepared,
+    attempt_frameshift_repair_with_margin, evaluate_pair_homology_prepared,
+    get_global_regime_tables, populate_pair_posteriors_prepared,
     prewarm_path_partitions_for_cohort, summarize_dna_bubble_composition, FrameshiftEvent,
     GlobalRegimeTables, PairForwardState, PairHomologyResult, PreparedSeq, PRIOR_MEAN_LEN,
 };
@@ -82,6 +82,10 @@ pub struct HorizonBubbleReport {
     pub macro_biophys_gain_nats: f64,
     pub delta_hydropathy: f64,
     pub delta_charge: f64,
+    #[serde(default)]
+    pub delta_gc: Option<f64>,
+    #[serde(default)]
+    pub delta_purine: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +96,9 @@ pub struct HomologyComponentReport {
     pub root_node_id: usize,
     pub tree_nodes: Vec<TreeNodeRecord>,
     pub unaligned_seqs: Vec<(String, String)>,
+    /// Unmodified raw input sequences prior to frameshift repair / stop trimming (for lossless archive provenance).
+    #[serde(default)]
+    pub orig_input_seqs: Vec<(String, String)>,
     pub num_columns: usize,
     pub num_global_fine_cols: usize,
     pub num_clade_local_cols: usize,
@@ -103,10 +110,17 @@ pub struct HomologyComponentReport {
     pub columns: Vec<AnnotatedColumn>,
 }
 
+fn default_genetic_code_id() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CohortHomologyLedger {
     pub mode: SeqMode,
     pub mito_tga_trp: bool,
+    /// NCBI translation table ID (1=Standard, 2=Vertebrate Mito, 4=Mito TGA=Trp, 11=Bacterial).
+    #[serde(default = "default_genetic_code_id")]
+    pub genetic_code_id: u8,
     pub num_sequences: usize,
     /// Sum of independent single-sequence lossless code lengths \sum_k L_0(X^(k)) in nats.
     pub raw_null_cohort_nats: f64,
@@ -215,7 +229,7 @@ impl PhyloNode {
 fn sanitize_newick_label(s: &str) -> String {
     s.chars()
         .map(|c| match c {
-            '(' | ')' | ':' | ';' | ',' | ' ' | '\t' => '_',
+            '(' | ')' | ':' | ';' | ',' | '[' | ']' | '\'' | '"' | ' ' | '\t' => '_',
             _ => c,
         })
         .collect()
@@ -289,13 +303,12 @@ fn orient_unrooted_tree(
     }
 }
 
-/// BioNJ (Gascuel 1997) variance-weighted Neighbor-Joining tree construction with
-/// exact diameter midpoint rerooting on decoupled evolutionary divergences `(dist_full, var_full)`.
-fn build_bionj_tree(
+/// BioNJ (Gascuel 1997) variance-weighted Neighbor-Joining tree construction taking ownership
+/// of dense `m x m` distance and variance buffers to avoid redundant multi-GiB allocations.
+fn build_bionj_tree_owned(
     indices: &[usize],
-    dist_full: &[f64],
-    var_full: &[f64],
-    n_full: usize,
+    mut dmat: Vec<f64>,
+    mut vmat: Vec<f64>,
 ) -> PhyloNode {
     let m = indices.len();
     assert!(m >= 1);
@@ -303,7 +316,7 @@ fn build_bionj_tree(
         return PhyloNode::Leaf(indices[0]);
     }
     if m == 2 {
-        let d = dist_full[indices[0] * n_full + indices[1]].max(0.0);
+        let d = dmat[1].max(0.0);
         return PhyloNode::Internal {
             left: Box::new(PhyloNode::Leaf(indices[0])),
             right: Box::new(PhyloNode::Leaf(indices[1])),
@@ -312,16 +325,19 @@ fn build_bionj_tree(
         };
     }
 
-    let n_unrooted = 2 * m - 2;
-    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::with_capacity(3); n_unrooted];
-    let mut dmat = vec![0.0f64; m * m];
-    let mut vmat = vec![0.0f64; m * m];
-    for a in 0..m {
-        for b in 0..m {
-            dmat[a * m + b] = dist_full[indices[a] * n_full + indices[b]].max(0.0);
-            vmat[a * m + b] = var_full[indices[a] * n_full + indices[b]].max(1e-8);
+    for v in &mut dmat {
+        if !(*v >= 0.0) {
+            *v = 0.0;
         }
     }
+    for v in &mut vmat {
+        if !(*v >= 1e-8) {
+            *v = 1e-8;
+        }
+    }
+
+    let n_unrooted = 2 * m - 2;
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::with_capacity(3); n_unrooted];
     let mut alive: Vec<(usize, usize)> = (0..m).map(|i| (i, i)).collect();
     let mut cur_dim = m;
 
@@ -346,16 +362,15 @@ fn build_bionj_tree(
         d2: f64,
         p2: (usize, usize),
     ) -> bool {
-        if q1 < q2 - 1e-11 {
-            true
-        } else if (q1 - q2).abs() <= 1e-11 {
-            if (d1 - d2).abs() > 1e-12 {
-                d1 < d2
-            } else {
-                p1 < p2
-            }
-        } else {
-            false
+        // Strict total lexicographic order (transitive under arbitrary Rayon parallel reduce trees).
+        match q1.total_cmp(&q2) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => match d1.total_cmp(&d2) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Greater => false,
+                std::cmp::Ordering::Equal => p1 < p2,
+            },
         }
     }
 
@@ -398,7 +413,7 @@ fn build_bionj_tree(
                     let d_row = &dmat[su * m..(su + 1) * m];
                     let mut l_q = f64::INFINITY;
                     let mut l_d = f64::INFINITY;
-                    let mut l_bp = (a, a + 1);
+                    let mut l_bp = (0usize, 1usize);
                     for b in (a + 1)..k {
                         let sv = alive[b].0;
                         let d_uv = d_row[sv];
@@ -412,7 +427,7 @@ fn build_bionj_tree(
                     (l_q, l_d, l_bp)
                 })
                 .reduce(
-                    || (f64::INFINITY, f64::INFINITY, (usize::MAX, usize::MAX)),
+                    || (f64::INFINITY, f64::INFINITY, (0usize, 1usize)),
                     |x, y| {
                         if better_bionj(x.0, x.1, x.2, y.0, y.1, y.2) {
                             x
@@ -430,7 +445,7 @@ fn build_bionj_tree(
                     let d_row = &dmat[su * m..(su + 1) * m];
                     let mut l_q = f64::INFINITY;
                     let mut l_d = f64::INFINITY;
-                    let mut l_bp = (a, a + 1);
+                    let mut l_bp = (0usize, 1usize);
                     for b in (a + 1)..k {
                         let sv = alive[b].0;
                         let d_uv = d_row[sv];
@@ -444,7 +459,7 @@ fn build_bionj_tree(
                     (l_q, l_d, l_bp)
                 })
                 .fold(
-                    (f64::INFINITY, f64::INFINITY, (usize::MAX, usize::MAX)),
+                    (f64::INFINITY, f64::INFINITY, (0usize, 1usize)),
                     |x, y| {
                         if better_bionj(x.0, x.1, x.2, y.0, y.1, y.2) {
                             x
@@ -491,8 +506,10 @@ fn build_bionj_tree(
                 let v_uw = vmat[su * m + sw];
                 let v_vw = vmat[sv * m + sw];
                 let d_nw = (lambda * (d_uw - len_u) + (1.0 - lambda) * (d_vw - len_v)).max(0.0);
-                let v_nw = (lambda * lambda * v_uw
-                    + (1.0 - lambda) * (1.0 - lambda) * v_vw
+                // Exact BioNJ variance update (Gascuel 1997, Eq. 9):
+                // Var(D_nw) = lambda * V_uw + (1 - lambda) * V_vw - lambda * (1 - lambda) * V_uv.
+                let v_nw = (lambda * v_uw
+                    + (1.0 - lambda) * v_vw
                     - lambda * (1.0 - lambda) * v_uv)
                     .max(1e-8);
                 dmat[su * m + sw] = d_nw;
@@ -1945,7 +1962,8 @@ fn align_subprofiles_5state(
                         mark_fn(pa, qa.saturating_sub(W_PROF), (qa + W_PROF).min(mr));
                         mark_fn(pb, qb.saturating_sub(W_PROF), (qb + W_PROF).min(mr));
                         for p in pa..=pb {
-                            let center = qa + (p - pa) * dq / dp.max(1);
+                            let center = qa
+                                + (((p - pa) as u64 * (dq as u64)) / (dp.max(1) as u64)) as usize;
                             mark_fn(p, center.saturating_sub(W_PROF), (center + W_PROF).min(mr));
                         }
                     }
@@ -2363,7 +2381,8 @@ fn align_subprofiles_5state(
                     mark_fn(pa, qa.saturating_sub(W_PROF), (qa + W_PROF).min(mr));
                     mark_fn(pb, qb.saturating_sub(W_PROF), (qb + W_PROF).min(mr));
                     for p in pa..=pb {
-                        let center = qa + (p - pa) * dq / dp.max(1);
+                        let center = qa
+                            + (((p - pa) as u64 * (dq as u64)) / (dp.max(1) as u64)) as usize;
                         mark_fn(p, center.saturating_sub(W_PROF), (center + W_PROF).min(mr));
                     }
                 }
@@ -2681,18 +2700,50 @@ fn uf_find(p: &mut [usize], x: usize) -> usize {
     r
 }
 
+const REGIME_LOCK_BUDGET_BYTES: usize = if cfg!(target_arch = "wasm32") {
+    64 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+
+#[inline]
+fn regime_lock_budget_exceeded(prepared: &[PreparedSeq], indices: Option<&[usize]>) -> bool {
+    let count = indices.map_or(prepared.len(), |v| v.len());
+    if count > 300 {
+        return true;
+    }
+    let mut est_bytes = 0usize;
+    let accum = |p: &PreparedSeq, acc: &mut usize| {
+        // Each populated sequence holds up to 2 * n_reg (~32) * L * K * 8 bytes across locks
+        let per_seq = p
+            .seq
+            .len()
+            .saturating_mul(p.seq.alpha_size)
+            .saturating_mul(2 * p.local_coarse_locks.len().max(1) * 8);
+        *acc = acc.saturating_add(per_seq);
+    };
+    if let Some(idxs) = indices {
+        for &g in idxs {
+            accum(&prepared[g], &mut est_bytes);
+            if est_bytes > REGIME_LOCK_BUDGET_BYTES {
+                return true;
+            }
+        }
+    } else {
+        for p in prepared {
+            accum(p, &mut est_bytes);
+            if est_bytes > REGIME_LOCK_BUDGET_BYTES {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[inline]
 fn is_clean_seq(p: &PreparedSeq) -> bool {
     p.seq.mode != SeqMode::Codon
         || (p.seq.nt_tokens.len().is_multiple_of(3) && !p.seq.has_unambiguous_internal_stop)
-}
-
-#[inline]
-fn needs_frameshift_fallback(px: &PreparedSeq, py: &PreparedSeq) -> bool {
-    if px.seq.mode != SeqMode::Codon {
-        return false;
-    }
-    !is_clean_seq(px) || !is_clean_seq(py)
 }
 
 fn eval_pair_with_fallback(
@@ -2702,14 +2753,11 @@ fn eval_pair_with_fallback(
     tables: &GlobalRegimeTables,
     compute_posteriors: bool,
 ) -> (PairHomologyResult, Option<PairForwardState>) {
-    if needs_frameshift_fallback(px, py) {
-        (
-            evaluate_pair_homology(&px.seq, &py.seq, gc, compute_posteriors),
-            None,
-        )
-    } else {
-        evaluate_pair_homology_prepared(px, py, gc, tables, compute_posteriors, Vec::new(), 0.0)
-    }
+    // Cohort-level frameshift repair (`audit_cohort_frameshifts`) runs before `PreparedSeq`
+    // construction and updates `seqs` + `cohort_frameshifts` in sync. Never silently mutate
+    // local clones during pairwise evaluation, which would desynchronize edge coordinates
+    // from `comp_seqs` and drop `FrameshiftEvent` provenance.
+    evaluate_pair_homology_prepared(px, py, gc, tables, compute_posteriors, Vec::new(), 0.0)
 }
 
 fn build_sparse_candidate_pairs_subset(prepared: &[PreparedSeq], subset: &[usize]) -> Vec<(usize, usize)> {
@@ -2744,8 +2792,9 @@ fn build_sparse_candidate_pairs_subset(prepared: &[PreparedSeq], subset: &[usize
         if glen < 2 {
             continue;
         }
-        if n > 400 && glen > 128 {
-            // Bounded clique sampling on massive cohorts only (> 400 seqs & > 128 group hits)
+        if glen > 64 {
+            // Bounded deterministic clique sampling on redundant k-mer clusters (> 64 group hits)
+            // prevents quadratic Pass-1 pair blowup on redundant cohorts (including N <= 400).
             for i in 0..glen {
                 let a = g[i].1 as usize;
                 for d in 1..=32 {
@@ -3010,8 +3059,10 @@ fn ensure_pairs_evaluated_with_posteriors(
         for (a, b, res) in results {
             pair_map.insert(pair_key(a, b), res);
         }
-        for p in prepared.iter_mut() {
-            p.reset_regime_locks();
+        if regime_lock_budget_exceeded(prepared, None) {
+            for p in prepared.iter_mut() {
+                p.reset_regime_locks();
+            }
         }
     }
 }
@@ -3503,16 +3554,93 @@ fn audit_cohort_frameshifts(
         return (Vec::new(), 0.0);
     }
 
-    let clean_candidates: Vec<usize> = (0..n)
+    let mut cohort_frameshifts: Vec<FrameshiftEvent> = Vec::new();
+    let mut cohort_fs_pen = 0.0f64;
+
+    let mut clean_candidates: Vec<usize> = (0..n)
         .filter(|&i| seqs[i].nt_tokens.len().is_multiple_of(3) && !seqs[i].has_unambiguous_internal_stop)
         .collect();
     if clean_candidates.is_empty() {
-        return (Vec::new(), 0.0);
+        // Uniformly 5'-clipped codon cohorts (e.g., partial amplicons starting at codon phase 1/2)
+        // have no frame-0 clean sisters despite being detected as `SeqMode::Codon`. Re-encode each
+        // sequence that has a strictly stop-free shifted reading frame (1 or 2) while preserving
+        // `orig_raw_seq` losslessly and charging exact terminal clipping MDL bits.
+        let ln4 = 4.0f64.ln();
+        for seq in seqs.iter_mut() {
+            // Never shift a sequence that is already stop-free in frame 0 (e.g., partial 3' codon tail).
+            if !seq.has_unambiguous_internal_stop {
+                continue;
+            }
+            let l_nt = seq.nt_masks.len();
+            if l_nt < 14 {
+                continue;
+            }
+            let mut best_phase: Option<(usize, usize)> = None;
+            for phase in 1..=2usize {
+                if l_nt < phase + 12 {
+                    continue;
+                }
+                let nc = (l_nt - phase) / 3;
+                let mut stops = 0usize;
+                for c in 0..(nc - 1) {
+                    let idx = phase + 3 * c;
+                    if gc.resolve_masks_to_sense_mask(
+                        seq.nt_masks[idx],
+                        seq.nt_masks[idx + 1],
+                        seq.nt_masks[idx + 2],
+                    ) == 0
+                    {
+                        stops += 1;
+                        break;
+                    }
+                }
+                if stops == 0 {
+                    let trail = (l_nt - phase) % 3;
+                    let clipped = phase + trail;
+                    if best_phase.map_or(true, |(_, bc)| clipped < bc) {
+                        best_phase = Some((phase, clipped));
+                    }
+                }
+            }
+            if let Some((phase, clipped)) = best_phase {
+                let nc = (l_nt - phase) / 3;
+                let end_nt = phase + nc * 3;
+                let orig_saved = seq.orig_raw_seq.clone();
+                let trimmed_raw = RawSeq {
+                    id: seq.id.clone(),
+                    raw_bytes: seq.nt_raw_chars[phase..end_nt].to_vec(),
+                };
+                let mut re_enc = EncodedSeq::from_raw(&trimmed_raw, SeqMode::Codon, gc);
+                re_enc.orig_raw_seq = orig_saved;
+                if !re_enc.has_unambiguous_internal_stop && re_enc.len() >= 4 {
+                    let bases: String = seq.nt_raw_chars[..phase]
+                        .iter()
+                        .map(|&b| b as char)
+                        .collect();
+                    let clip_pen = 3.0f64.ln() + (clipped as f64) * ln4;
+                    cohort_fs_pen += clip_pen;
+                    cohort_frameshifts.push(FrameshiftEvent {
+                        seq_id: seq.id.clone(),
+                        approx_codon_pos: 0,
+                        nt_pos: 0,
+                        phase_shift: phase as u8,
+                        mdl_gain_nats: 0.0,
+                        edit_kind: "phase_clip".to_string(),
+                        orig_bases: bases,
+                    });
+                    *seq = re_enc;
+                }
+            }
+        }
+        clean_candidates = (0..n)
+            .filter(|&i| seqs[i].nt_tokens.len() % 3 == 0 && !seqs[i].has_unambiguous_internal_stop)
+            .collect();
+        if clean_candidates.is_empty() {
+            return (cohort_frameshifts, cohort_fs_pen);
+        }
     }
 
     let nt9mers: Vec<Vec<u32>> = seqs.par_iter().map(extract_nt9mers).collect();
-    let mut cohort_frameshifts: Vec<FrameshiftEvent> = Vec::new();
-    let mut cohort_fs_pen = 0.0f64;
 
     // Pass A: explicit length-mod-3 != 0 or internal-stop frameshift candidates
     let repairs_a: Vec<Option<(EncodedSeq, Vec<FrameshiftEvent>, f64)>> = (0..n)
@@ -3779,7 +3907,9 @@ fn build_quick_component_profile(
         });
     }
 
-    if _n_total > 30 {
+    // Pass 1 uses DENSE_PAIR_MAX_N = 20; any cohort with > 20 sequences took the sparse
+    // forward-only path, so populate intra-component posteriors here before Pass-2 rescue.
+    if _n_total > 20 {
         let mut internal_pairs = Vec::new();
         for a in 0..m {
             for b in (a + 1)..m {
@@ -4349,7 +4479,7 @@ fn score_alignment_cohort_mdl(
     }
 
     let mut col_pair_surplus = vec![0.0f64; n_cols];
-    let mut col_sup_edges: Vec<Vec<(u16, u16)>> = vec![Vec::new(); n_cols];
+    let mut col_sup_edges: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_cols];
     for &(a, b, w_ab) in &ctx.active_pairs {
         let pa = &pos_to_col[a];
         let pb = &pos_to_col[b];
@@ -4359,7 +4489,7 @@ fn score_alignment_cohort_mdl(
             if ca != usize::MAX && ca == pb[ib as usize] {
                 col_pair_surplus[ca] += w_ab * pf;
                 if pf >= 0.10 {
-                    col_sup_edges[ca].push((a as u16, b as u16));
+                    col_sup_edges[ca].push((a as u32, b as u32));
                 }
             }
         }
@@ -4630,14 +4760,18 @@ fn extract_tree_bipartitions(node: &PhyloNode, m: usize) -> (Vec<usize>, Vec<(f6
             let (mut l_leaves, mut l_splits) = extract_tree_bipartitions(left, m);
             let (mut r_leaves, r_splits) = extract_tree_bipartitions(right, m);
             l_splits.extend(r_splits);
+            let is_root = l_leaves.len() + r_leaves.len() == m;
             if l_leaves.len() >= 2 && m - l_leaves.len() >= 2 {
-                let weight = (len_left + len_right)
-                    * (l_leaves.len().min(m - l_leaves.len()) as f64);
+                let w_edge = if is_root {
+                    *len_left + *len_right
+                } else {
+                    *len_left
+                };
+                let weight = w_edge * (l_leaves.len().min(m - l_leaves.len()) as f64);
                 l_splits.push((weight, l_leaves.clone()));
             }
-            if r_leaves.len() >= 2 && m - r_leaves.len() >= 2 && l_leaves.len() != r_leaves.len() {
-                let weight = (len_left + len_right)
-                    * (r_leaves.len().min(m - r_leaves.len()) as f64);
+            if !is_root && r_leaves.len() >= 2 && m - r_leaves.len() >= 2 {
+                let weight = (*len_right) * (r_leaves.len().min(m - r_leaves.len()) as f64);
                 l_splits.push((weight, r_leaves.clone()));
             }
             l_leaves.append(&mut r_leaves);
@@ -5017,25 +5151,58 @@ fn refine_alignment_topology_free_passes(
     cur_cols
 }
 
+/// BioNJ (Gascuel 1997) variance-weighted Neighbor-Joining tree construction with
+/// exact diameter midpoint rerooting on decoupled evolutionary divergences `(dist_full, var_full)`.
+fn build_bionj_tree(
+    indices: &[usize],
+    dist_full: &[f64],
+    var_full: &[f64],
+    n_full: usize,
+) -> PhyloNode {
+    let m = indices.len();
+    assert!(m >= 1);
+    if m == 1 {
+        return PhyloNode::Leaf(indices[0]);
+    }
+    if m == 2 {
+        let d = dist_full[indices[0] * n_full + indices[1]].max(0.0);
+        return PhyloNode::Internal {
+            left: Box::new(PhyloNode::Leaf(indices[0])),
+            right: Box::new(PhyloNode::Leaf(indices[1])),
+            len_left: 0.5 * d,
+            len_right: 0.5 * d,
+        };
+    }
+    let mut dmat = vec![0.0f64; m * m];
+    let mut vmat = vec![0.0f64; m * m];
+    for a in 0..m {
+        for b in 0..m {
+            dmat[a * m + b] = dist_full[indices[a] * n_full + indices[b]].max(0.0);
+            vmat[a * m + b] = var_full[indices[a] * n_full + indices[b]].max(1e-8);
+        }
+    }
+    build_bionj_tree_owned(indices, dmat, vmat)
+}
+
 /// Re-estimate the component BioNJ tree jointly from verified co-aligned core columns
 /// (using purely empirical cohort state frequencies, zero external matrices) and transducer (d_evol, v_evol).
+/// Consumes `d_comb` and `v_comb` in place to eliminate duplicate dense `m x m` allocations.
 fn reestimate_core_bionj_tree(
     cols: &[Vec<(usize, usize)>],
     lookup: &ConsistentEdgeLookup,
     comp_seqs: &[EncodedSeq],
     _gc: &GeneticCode,
-    init_dist: &[f64],
-    init_var: &[f64],
+    mut d_comb: Vec<f64>,
+    mut v_comb: Vec<f64>,
     taxon_nu: &[f64],
     m: usize,
-) -> (PhyloNode, Vec<f64>) {
+    keep_core_dist: bool,
+) -> (PhyloNode, Option<Vec<f64>>) {
     let mode = comp_seqs.first().map(|s| s.mode).unwrap_or(SeqMode::Protein);
     let k_dim = if mode.is_dna_alphabet() { 4 } else { 20 };
 
     let mut pi_counts = vec![0.5f64; k_dim];
     let mut tot_w = 0.5 * (k_dim as f64);
-    let mut d_comb = init_dist.to_vec();
-    let mut v_comb = init_var.to_vec();
 
     if m <= 128 {
         let mut n_co = vec![0usize; m * m];
@@ -5096,9 +5263,9 @@ fn reestimate_core_bionj_tree(
                     let norm_s = ((f_id - b0) / one_minus_b0).clamp(0.03, 1.0);
                     let t_core = -one_minus_b0 * norm_s.ln();
                     let v_core = (t_core + 0.04) / ((n_ab as f64) + 5.0);
-                    let v_init = init_var[a * m + b].max(1e-6);
+                    let v_init = v_comb[a * m + b].max(1e-6);
                     let w_core = (v_init / (v_init + v_core)).clamp(0.15, 0.85);
-                    let d = w_core * t_core + (1.0 - w_core) * init_dist[a * m + b];
+                    let d = w_core * t_core + (1.0 - w_core) * d_comb[a * m + b];
                     let v = 1.0 / (1.0 / v_init + 1.0 / v_core.max(1e-6));
                     d_comb[a * m + b] = d;
                     d_comb[b * m + a] = d;
@@ -5171,9 +5338,9 @@ fn reestimate_core_bionj_tree(
                 let norm_s = ((f_id - b0) / one_minus_b0).clamp(0.03, 1.0);
                 let t_core = -one_minus_b0 * norm_s.ln();
                 let v_core = (t_core + 0.04) / ((n_ab as f64) + 5.0);
-                let v_init = init_var[a * m + b].max(1e-6);
+                let v_init = v_comb[a * m + b].max(1e-6);
                 let w_core = (v_init / (v_init + v_core)).clamp(0.15, 0.85);
-                let d = w_core * t_core + (1.0 - w_core) * init_dist[a * m + b];
+                let d = w_core * t_core + (1.0 - w_core) * d_comb[a * m + b];
                 let v = 1.0 / (1.0 / v_init + 1.0 / v_core.max(1e-6));
                 Some((a, b, d, v))
             })
@@ -5190,9 +5357,14 @@ fn reestimate_core_bionj_tree(
         }
     }
 
+    let core_dist_saved = if keep_core_dist {
+        Some(d_comb.clone())
+    } else {
+        None
+    };
     let local_leaf_ids: Vec<usize> = (0..m).collect();
-    let tree = build_bionj_tree(&local_leaf_ids, &d_comb, &v_comb, m);
-    (tree, d_comb)
+    let tree = build_bionj_tree_owned(&local_leaf_ids, d_comb, v_comb);
+    (tree, core_dist_saved)
 }
 
 struct ProjectedComponentAlignment {
@@ -5214,6 +5386,7 @@ fn project_alignment_onto_tree_with_extras(
     root_node_id: usize,
     lookup_opt: Option<&ConsistentEdgeLookup>,
     bubble_x_override: Option<&[Vec<f64>]>,
+    cod_x_override: Option<&[Vec<f64>]>,
     extra_col_post: Option<(&[f64], &[usize])>,
     comp_seqs: &[EncodedSeq],
     _gc: &GeneticCode,
@@ -5311,7 +5484,7 @@ fn project_alignment_onto_tree_with_extras(
     }
 
     let bubble_src = bubble_x_override.unwrap_or_else(|| &lookup_opt.unwrap().bubble_x_by_seq);
-    let cod_src_opt = lookup_opt.map(|lk| &lk.cod_x_by_seq);
+    let cod_src_opt = cod_x_override.or_else(|| lookup_opt.map(|lk| lk.cod_x_by_seq.as_slice()));
     let mut annotated_cols = Vec::with_capacity(num_cols);
     let mut num_global_fine = 0usize;
     let mut num_clade_local = 0usize;
@@ -5569,35 +5742,33 @@ fn project_alignment_onto_tree_with_extras(
                                     .enumerate()
                                     .filter_map(|(t, opt)| opt.map(|(lo, hi)| (t, lo, hi - lo + 1)))
                                     .collect();
-                                let (dom_label, gain, d_hydro, d_chg) = if mode.is_dna_alphabet() {
-                                    let (lbl, gn, d_gc, d_pur) =
-                                        summarize_dna_bubble_composition(&nt_l, &nt_r);
-                                    (
-                                        lbl,
-                                        gn.unwrap_or(0.0),
-                                        d_gc.unwrap_or(0.0),
-                                        d_pur.unwrap_or(0.0),
-                                    )
-                                } else {
-                                    let mut joint = [0usize; NUM_BIOPHYS_CLASSES];
-                                    let mut dom = 0usize;
-                                    for k in 0..NUM_BIOPHYS_CLASSES {
-                                        joint[k] = counts_l[k] + counts_r[k];
-                                        if joint[k] > joint[dom] {
-                                            dom = k;
+                                let (dom_label, gain, d_hydro, d_chg, d_gc_opt, d_pur_opt) =
+                                    if mode.is_dna_alphabet() {
+                                        let (lbl, gn, d_gc, d_pur) =
+                                            summarize_dna_bubble_composition(&nt_l, &nt_r);
+                                        (lbl, gn.unwrap_or(0.0), 0.0, 0.0, d_gc, d_pur)
+                                    } else {
+                                        let mut joint = [0usize; NUM_BIOPHYS_CLASSES];
+                                        let mut dom = 0usize;
+                                        for k in 0..NUM_BIOPHYS_CLASSES {
+                                            joint[k] = counts_l[k] + counts_r[k];
+                                            if joint[k] > joint[dom] {
+                                                dom = k;
+                                            }
                                         }
-                                    }
-                                    let alpha = [1.0f64; NUM_BIOPHYS_CLASSES];
-                                    let gn = exchangeable_dirichlet_seq_ln_prob(&joint, &alpha)
-                                        - exchangeable_dirichlet_seq_ln_prob(&counts_l, &alpha)
-                                        - exchangeable_dirichlet_seq_ln_prob(&counts_r, &alpha);
-                                    (
-                                        Some(BIOPHYS_CLASS_NAMES[dom].to_string()),
-                                        gn,
-                                        (prop_r[0] / nr as f64) - (prop_l[0] / nl as f64),
-                                        (prop_r[2] / nr as f64) - (prop_l[2] / nl as f64),
-                                    )
-                                };
+                                        let alpha = [1.0f64; NUM_BIOPHYS_CLASSES];
+                                        let gn = exchangeable_dirichlet_seq_ln_prob(&joint, &alpha)
+                                            - exchangeable_dirichlet_seq_ln_prob(&counts_l, &alpha)
+                                            - exchangeable_dirichlet_seq_ln_prob(&counts_r, &alpha);
+                                        (
+                                            Some(BIOPHYS_CLASS_NAMES[dom].to_string()),
+                                            gn,
+                                            (prop_r[0] / nr as f64) - (prop_l[0] / nl as f64),
+                                            (prop_r[2] / nr as f64) - (prop_l[2] / nl as f64),
+                                            None,
+                                            None,
+                                        )
+                                    };
                                 local_bubbles.push(HorizonBubbleReport {
                                     tree_merge_step: cur_step,
                                     split_node_id,
@@ -5613,6 +5784,8 @@ fn project_alignment_onto_tree_with_extras(
                                     macro_biophys_gain_nats: gain,
                                     delta_hydropathy: d_hydro,
                                     delta_charge: d_chg,
+                                    delta_gc: d_gc_opt,
+                                    delta_purine: d_pur_opt,
                                 });
                             }
                         }
@@ -5656,6 +5829,7 @@ fn project_alignment_onto_tree(
         tree_nodes,
         root_node_id,
         Some(lookup),
+        None,
         None,
         None,
         comp_seqs,
@@ -6123,7 +6297,16 @@ pub fn analyze_unaligned_cohort(
     raw_seqs: &[RawSeq],
     explicit_mode: Option<SeqMode>,
 ) -> CohortHomologyLedger {
-    let gc = GeneticCode::for_cohort(raw_seqs);
+    analyze_unaligned_cohort_with_gcode(raw_seqs, explicit_mode, None)
+}
+
+/// Same as `analyze_unaligned_cohort`, allowing an explicit `GeneticCode` (e.g., NCBI Table 2).
+pub fn analyze_unaligned_cohort_with_gcode(
+    raw_seqs: &[RawSeq],
+    explicit_mode: Option<SeqMode>,
+    explicit_gc: Option<GeneticCode>,
+) -> CohortHomologyLedger {
+    let gc = explicit_gc.unwrap_or_else(|| GeneticCode::for_cohort(raw_seqs));
     let mode = explicit_mode.unwrap_or_else(|| detect_seq_mode(raw_seqs, &gc));
     let mut seqs: Vec<EncodedSeq> = raw_seqs
         .iter()
@@ -6142,16 +6325,50 @@ pub fn analyze_unaligned_cohort(
         .collect();
     let seq_lens: Vec<usize> = prepared.iter().map(|p| p.seq.len()).collect();
     let non_ambig_lens: Vec<usize> = prepared.iter().map(|p| p.seq.non_ambig_len).collect();
-    if n >= 2 && mode != SeqMode::Hybrid {
-        prewarm_path_partitions_for_cohort(&seq_lens, &tables.regimes, PRIOR_MEAN_LEN);
+    if n >= 2 {
+        if mode == SeqMode::Hybrid {
+            crate::hybrid::record_hybrid_cohort_max_ly(&seq_lens);
+        } else {
+            prewarm_path_partitions_for_cohort(&seq_lens, &tables.regimes, PRIOR_MEAN_LEN);
+        }
     }
     let single_null_nats: Vec<f64> = prepared.iter().map(|p| p.l0_nats).collect();
-    let raw_null_cohort_nats: f64 = single_null_nats.iter().sum();
+    // Compute cohort-level null baseline on raw pre-repair sequences whenever frameshift edits
+    // occurred so `raw_null_cohort_nats` is strictly independent of sister-guided repairs.
+    let raw_null_cohort_nats: f64 = if cohort_frameshifts.is_empty() {
+        single_null_nats.iter().sum()
+    } else {
+        let repaired_ids: HashSet<&str> = cohort_frameshifts
+            .iter()
+            .map(|ev| ev.seq_id.as_str())
+            .collect();
+        let ln4 = 4.0f64.ln();
+        let bg_pi = crate::models::default_background_pi(mode, &gc);
+        (0..n)
+            .map(|i| {
+                if repaired_ids.contains(prepared[i].seq.id.as_str()) {
+                    let raw_enc = EncodedSeq::from_raw(&raw_seqs[i], mode, &gc);
+                    crate::mdl::SingleSeqNullProfile::compute_with_masks(
+                        &raw_enc.tokens,
+                        &raw_enc.ambig_masks,
+                        raw_enc.alphabet_size(),
+                        &bg_pi,
+                    )
+                    .payload_nats
+                        + crate::transducer::geometric_len_nats(raw_enc.len())
+                        + ((raw_enc.nt_tokens.len() % 3) as f64) * ln4
+                } else {
+                    single_null_nats[i]
+                }
+            })
+            .sum()
+    };
 
     if n == 0 {
         return CohortHomologyLedger {
             mode,
             mito_tga_trp: gc.mito_tga_trp,
+            genetic_code_id: gc.table_id,
             num_sequences: 0,
             raw_null_cohort_nats: 0.0,
             provenance_cohort_nats: 0.0,
@@ -6181,6 +6398,7 @@ pub fn analyze_unaligned_cohort(
         return CohortHomologyLedger {
             mode,
             mito_tga_trp: gc.mito_tga_trp,
+            genetic_code_id: gc.table_id,
             num_sequences: 1,
             raw_null_cohort_nats,
             provenance_cohort_nats: raw_null_cohort_nats,
@@ -6193,6 +6411,7 @@ pub fn analyze_unaligned_cohort(
                 root_node_id,
                 tree_nodes,
                 unaligned_seqs: vec![(prepared[0].seq.id.clone(), aln_str.clone())],
+                orig_input_seqs: vec![(prepared[0].seq.id.clone(), prepared[0].seq.orig_raw_seq.clone())],
                 num_columns: l1,
                 num_global_fine_cols: 0,
                 num_clade_local_cols: 0,
@@ -6301,8 +6520,10 @@ pub fn analyze_unaligned_cohort(
                     state_map.insert(pk, s);
                 }
             }
-            for &g in &skeleton.med_global {
-                prepared[g].reset_regime_locks();
+            if regime_lock_budget_exceeded(&prepared, Some(&skeleton.med_global)) {
+                for &g in &skeleton.med_global {
+                    prepared[g].reset_regime_locks();
+                }
             }
         }
     }
@@ -6390,7 +6611,8 @@ pub fn analyze_unaligned_cohort(
         })
         .sum();
     if s_iso >= 4 {
-        let iso_pair_thresh = (((s_iso - 2) * s_iso * (s_iso - 1) / 2) as f64).ln();
+        let iso_pair_thresh =
+            (((s_iso - 2) as f64) * (s_iso as f64) * ((s_iso - 1) as f64) * 0.5).ln();
         let mut to_split: Vec<(usize, usize, usize)> = Vec::new();
         for (&root_key, members) in &comp_groups {
             if members.len() == 2
@@ -6463,6 +6685,7 @@ pub fn analyze_unaligned_cohort(
                 root_node_id,
                 tree_nodes,
                 unaligned_seqs: vec![(comp_names[0].clone(), aln_str.clone())],
+                orig_input_seqs: vec![(comp_names[0].clone(), seq0.orig_raw_seq.clone())],
                 num_columns: seq0.len(),
                 num_global_fine_cols: 0,
                 num_clade_local_cols: 0,
@@ -6784,19 +7007,18 @@ pub fn analyze_unaligned_cohort(
                     &local_dist,
                     &obj_ctx,
                 );
-                let (core_tree, core_dist) = reestimate_core_bionj_tree(
+                let (core_tree, core_dist_opt) = reestimate_core_bionj_tree(
                     &refined_cols,
                     &lookup,
                     &skel_comp_seqs,
                     &gc,
-                    &local_dist,
-                    &local_var,
+                    local_dist,
+                    local_var,
                     &taxon_nu,
                     m_skel,
+                    m_skel <= 48,
                 );
-                drop(local_var);
-                drop(local_dist);
-                if m_skel <= 48 {
+                if let Some(core_dist) = core_dist_opt {
                     let (core_tree_nodes, core_root_id, _) =
                         core_tree.flatten_and_label(&skel_comp_names);
                     let core_prof = assemble_profile_on_tree(
@@ -6916,6 +7138,12 @@ pub fn analyze_unaligned_cohort(
 
             let mut full_cols: Vec<Vec<(usize, usize)>> = (0..num_cols).map(|_| Vec::new()).collect();
             let mut full_bubble_x: Vec<Vec<f64>> = Vec::with_capacity(m_full);
+            let has_cod_x = !skel_lookup.cod_x_by_seq.is_empty();
+            let mut full_cod_x: Vec<Vec<f64>> = if has_cod_x {
+                Vec::with_capacity(m_full)
+            } else {
+                Vec::new()
+            };
 
             for (t_full, &g_idx) in full_global_indices.iter().enumerate() {
                 let (s_loc, fl_opt) = global_role[&g_idx];
@@ -6927,6 +7155,15 @@ pub fn analyze_unaligned_cohort(
                             full_cols[c_idx].push((t_full, pos));
                         }
                         full_bubble_x.push(skel_lookup.bubble_x_by_seq[s_loc].clone());
+                        if has_cod_x {
+                            full_cod_x.push(
+                                skel_lookup
+                                    .cod_x_by_seq
+                                    .get(s_loc)
+                                    .cloned()
+                                    .unwrap_or_else(|| vec![0.0; seq_len]),
+                            );
+                        }
                     }
                     Some((delta, cond_nats)) => {
                         provenance_cohort_nats += cond_nats;
@@ -6937,6 +7174,15 @@ pub fn analyze_unaligned_cohort(
                         full_bubble_x.push(
                             skel_lookup.bubble_x_by_seq[s_loc][delta..delta + seq_len].to_vec(),
                         );
+                        if has_cod_x {
+                            let cvec = skel_lookup
+                                .cod_x_by_seq
+                                .get(s_loc)
+                                .and_then(|v| v.get(delta..delta + seq_len))
+                                .map(|s| s.to_vec())
+                                .unwrap_or_else(|| vec![0.0; seq_len]);
+                            full_cod_x.push(cvec);
+                        }
                     }
                 }
             }
@@ -7011,6 +7257,7 @@ pub fn analyze_unaligned_cohort(
                 root_node_id,
                 None,
                 Some(&full_bubble_x),
+                if has_cod_x { Some(&full_cod_x) } else { None },
                 Some((&col_post_sum, &col_pair_cnt)),
                 &full_comp_seqs,
                 &gc,
@@ -7056,6 +7303,10 @@ pub fn analyze_unaligned_cohort(
             .iter()
             .map(|s| (s.id.clone(), s.concat_tokens()))
             .collect();
+        let orig_input_seqs: Vec<(String, String)> = comp_seqs
+            .iter()
+            .map(|s| (s.id.clone(), s.orig_raw_seq.clone()))
+            .collect();
 
         let mut comp_fs: Vec<FrameshiftEvent> = Vec::new();
         for name in &comp_names {
@@ -7073,6 +7324,7 @@ pub fn analyze_unaligned_cohort(
             root_node_id,
             tree_nodes,
             unaligned_seqs,
+            orig_input_seqs,
             num_columns: num_cols,
             num_global_fine_cols: projected.num_global_fine,
             num_clade_local_cols: projected.num_clade_local,
@@ -7120,6 +7372,7 @@ pub fn analyze_unaligned_cohort(
     CohortHomologyLedger {
         mode,
         mito_tga_trp: gc.mito_tga_trp,
+        genetic_code_id: gc.table_id,
         num_sequences: n,
         raw_null_cohort_nats,
         provenance_cohort_nats,

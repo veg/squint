@@ -175,7 +175,7 @@ impl HybridTransducerParams {
     }
 }
 
-/// Precomputed substitution & copula tables for all 5 hybrid regimes.
+/// Precomputed substitution & copula tables for all 7 hybrid regimes.
 pub struct HybridGlobalTables {
     pub regimes: Vec<HybridRegime>,
     /// 4x4 nucleotide copula ratio matrices R_nt[x*4 + y] = P_nt(y|x)/0.25 for each regime.
@@ -190,16 +190,18 @@ pub struct HybridGlobalTables {
     pub n_sense: usize,
 }
 
-static HYBRID_TABLES_STD: OnceLock<Arc<HybridGlobalTables>> = OnceLock::new();
-static HYBRID_TABLES_MITO: OnceLock<Arc<HybridGlobalTables>> = OnceLock::new();
+static HYBRID_TABLES_CACHE: OnceLock<RwLock<HashMap<u8, Arc<HybridGlobalTables>>>> =
+    OnceLock::new();
 
 pub fn get_hybrid_global_tables(gc: &GeneticCode) -> Arc<HybridGlobalTables> {
-    let slot = if gc.mito_tga_trp {
-        &HYBRID_TABLES_MITO
-    } else {
-        &HYBRID_TABLES_STD
-    };
-    slot.get_or_init(|| {
+    let cache = HYBRID_TABLES_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    {
+        let guard = cache.read().unwrap();
+        if let Some(t) = guard.get(&gc.table_id) {
+            return Arc::clone(t);
+        }
+    }
+    let built = {
         let regimes = candidate_hybrid_regimes();
         let pi_nt = [0.25f64; 4];
         let n_sense = gc.num_sense;
@@ -274,8 +276,13 @@ pub fn get_hybrid_global_tables(gc: &GeneticCode) -> Arc<HybridGlobalTables> {
             tri64_to_sense,
             n_sense,
         })
-    })
-    .clone()
+    };
+    let mut guard = cache.write().unwrap();
+    if let Some(existing) = guard.get(&gc.table_id) {
+        return Arc::clone(existing);
+    }
+    guard.insert(gc.table_id, Arc::clone(&built));
+    built
 }
 
 // ---------- Fast IEEE-754 power-of-2 block scaling helpers ----------
@@ -352,21 +359,24 @@ fn scaled_to_ln(m: f64, e: i32) -> f64 {
 fn normalize_block_f64(slice: &mut [f64], base_e: i32) -> i32 {
     let mut max_v = 0.0f64;
     for &v in slice.iter() {
-        if v > max_v {
+        if v.is_finite() && v > max_v {
             max_v = v;
         }
     }
     if max_v == 0.0 {
         return ZERO_EXP;
     }
-    let exp = (((max_v.to_bits() >> 52) & 0x7ff) as i32) - 1023;
-    if exp != 0 {
-        let sc = pow2_scale(-exp);
+    let mut m_tmp = max_v;
+    let mut shift = 0i32;
+    canon_scalar(&mut m_tmp, &mut shift);
+    let clamped = shift.clamp(-1020, 1020);
+    if clamped != 0 {
+        let sc = pow2_scale(-clamped);
         for v in slice.iter_mut() {
             *v *= sc;
         }
     }
-    base_e + exp
+    base_e + clamped
 }
 
 fn build_e_pre(p: &HybridTransducerParams, ly: usize) -> (Vec<f64>, Vec<i32>) {
@@ -980,14 +990,34 @@ pub fn compute_hybrid_ln_path_partition_vec(
 }
 
 const HYBRID_CACHE_SHARDS: usize = 64;
-static HYBRID_PATH_CACHE: OnceLock<Vec<RwLock<HashMap<(usize, usize, usize), Vec<f64>>>>> =
+static HYBRID_PATH_CACHE: OnceLock<Vec<RwLock<HashMap<(usize, usize, u64), Vec<f64>>>>> =
     OnceLock::new();
+static HYBRID_MAX_LY_HINT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn record_hybrid_cohort_max_ly(seq_lens: &[usize]) {
+    if let Some(&max_l) = seq_lens.iter().max() {
+        HYBRID_MAX_LY_HINT.store(max_l, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Clear cached Hybrid path-partition vectors and reset the cohort length hint.
+pub fn clear_hybrid_path_cache() {
+    HYBRID_MAX_LY_HINT.store(0, std::sync::atomic::Ordering::Relaxed);
+    if let Some(shards) = HYBRID_PATH_CACHE.get() {
+        for shard in shards {
+            if let Ok(mut guard) = shard.write() {
+                guard.clear();
+            }
+        }
+    }
+}
 
 #[inline]
-fn hybrid_cache_shard_idx(lx: usize, reg_idx: usize, bucket_ly: usize) -> usize {
+fn hybrid_cache_shard_idx(lx: usize, reg_idx: usize, prior_bits: u64) -> usize {
     let h = (lx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (reg_idx as u64).rotate_left(19)
-        ^ (bucket_ly as u64).rotate_left(37);
+        ^ prior_bits.rotate_left(37);
     ((h ^ (h >> 32)) as usize) & (HYBRID_CACHE_SHARDS - 1)
 }
 
@@ -1003,30 +1033,40 @@ pub fn compute_hybrid_ln_path_partition(
             .map(|_| RwLock::new(HashMap::new()))
             .collect()
     });
-    let bucket_ly = ly.max(64).next_power_of_two();
-    let key = (lx, reg_idx, bucket_ly);
-    let shard = &shards[hybrid_cache_shard_idx(lx, reg_idx, bucket_ly)];
-    {
+    let prior_bits = prior_mean_len.to_bits();
+    let key = (lx, reg_idx, prior_bits);
+    let shard = &shards[hybrid_cache_shard_idx(lx, reg_idx, prior_bits)];
+    let prev_len = {
         let guard = shard.read().unwrap();
         if let Some(v) = guard.get(&key) {
             if ly < v.len() {
                 return v[ly];
             }
+            v.len()
+        } else {
+            0
         }
-    }
-    let vec_z = compute_hybrid_ln_path_partition_vec(lx, bucket_ly, reg, prior_mean_len);
+    };
+    let hint = HYBRID_MAX_LY_HINT.load(std::sync::atomic::Ordering::Relaxed);
+    let target_max = (ly + 64).max(hint + 16).max(prev_len * 2);
+    let vec_z = compute_hybrid_ln_path_partition_vec(lx, target_max, reg, prior_mean_len);
     let val = vec_z[ly];
     let mut guard = shard.write().unwrap();
     let cur_elems: usize = guard.values().map(|v| v.len()).sum();
     if (guard.len() >= 16 || cur_elems + vec_z.len() > 262_144) && !guard.is_empty() {
         let drop_n = (guard.len() / 2).max(1);
-        let keys_to_drop: Vec<(usize, usize, usize)> =
+        let keys_to_drop: Vec<(usize, usize, u64)> =
             guard.keys().take(drop_n).copied().collect();
         for k_drop in keys_to_drop {
             guard.remove(&k_drop);
         }
     }
-    guard.insert(key, vec_z);
+    let replace = guard.get(&key).is_none_or(|v| v.len() <= ly);
+    if replace {
+        guard.insert(key, vec_z);
+    } else {
+        return guard[&key][ly];
+    }
     val
 }
 
@@ -1045,7 +1085,7 @@ pub struct TripletCache {
 }
 
 impl TripletCache {
-    fn for_x(px: &PreparedSeq, tables: &HybridGlobalTables) -> Self {
+    pub fn for_x(px: &PreparedSeq, tables: &HybridGlobalTables) -> Self {
         let l = px.seq.len();
         let mut tri64 = vec![255u8; l];
         let mut sense = vec![255u8; l];
@@ -1063,7 +1103,7 @@ impl TripletCache {
         Self { tri64, sense, q0_tri: Vec::new(), q0_over_m0: Vec::new() }
     }
 
-    fn for_y(py: &PreparedSeq, tables: &HybridGlobalTables) -> Self {
+    pub fn for_y(py: &PreparedSeq, tables: &HybridGlobalTables) -> Self {
         let l = py.seq.len();
         let mut tri64 = vec![255u8; l];
         let mut sense = vec![255u8; l];
@@ -1648,6 +1688,7 @@ pub fn run_hybrid_fb_corridor(
         }
     }
 
+    canon_scalar(&mut eof_m, &mut eof_e);
     let ln_odds = scaled_to_ln(eof_m, eof_e);
     let ln_prob = if ln_odds > NEG_INF {
         ln_odds + sum_ln_m0_y
@@ -1729,9 +1770,10 @@ pub fn run_hybrid_fb_corridor(
         );
 
         // 2. DNA match emissions for next row r = i (needed for (i,j)->(i+1,j+1), consuming x[i], y[j])
+        // `c_hi` is inclusive, so `hi` must be `(c_hi + 1).min(ly)` to include transitions leaving `j == c_hi`.
         let (en1_lo, en1_hi) = if has_n1 {
             let lo = c_lo;
-            let hi = c_hi.min(ly);
+            let hi = (c_hi + 1).min(ly);
             compute_dna_row_emissions(
                 i,
                 lo,
@@ -1752,7 +1794,7 @@ pub fn run_hybrid_fb_corridor(
         // 3. Codon match emissions for row r = i (needed for (i,j)->(i+3,j+3), consuming x[i..i+3], y[j..j+3])
         let (en3_lo, en3_hi) = if has_n3 && ly >= 3 {
             let lo = c_lo;
-            let hi = c_hi.min(ly - 2);
+            let hi = (c_hi + 1).min(ly - 2);
             if lo < hi {
                 compute_codon_row_emissions(
                     i,
@@ -1928,6 +1970,9 @@ pub fn run_hybrid_fb_corridor(
                     let de = fwd_b_exp + e_ref - eof_e;
                     if de >= -60 {
                         let scale = pow2_scale(de) / eof_m;
+                        if !scale.is_finite() {
+                            continue;
+                        }
                         let fbase = (row_cell_base + (j - c_lo)) * H_NB;
 
                         // 1-nt DNA match posterior at (i-1, j-1)
@@ -2059,21 +2104,26 @@ pub fn evaluate_hybrid_pair_homology_prepared(
     let mut ln_p_xy_all = vec![NEG_INF; n_reg];
     let mut ln_p_yx_all = vec![NEG_INF; n_reg];
 
-    // Precompute local coarse tilts per regime (fast O(L * 16) for DNA!)
-    let mut coarse_x_by_reg: Vec<Vec<f64>> = Vec::with_capacity(n_reg);
-    let mut coarse_y_by_reg: Vec<Vec<f64>> = Vec::with_capacity(n_reg);
-    for g in 0..n_reg {
-        coarse_x_by_reg.push(precompute_local_coarse_tilts(
-            &px.seq,
-            &tables.dna_coarse_copulas[g],
-            8,
-        ));
-        coarse_y_by_reg.push(precompute_local_coarse_tilts(
-            &py.seq,
-            &tables.dna_coarse_copulas[g],
-            8,
-        ));
-    }
+    // Lazily cache per-sequence local coarse tilts inside `PreparedSeq::local_coarse_locks`
+    // so multi-sequence Hybrid cohorts compute DNA coarse tilts at most once per (seq, regime).
+    let coarse_x_by_reg: Vec<&[f64]> = (0..n_reg)
+        .map(|g| {
+            px.local_coarse_locks[g]
+                .get_or_init(|| {
+                    precompute_local_coarse_tilts(&px.seq, &tables.dna_coarse_copulas[g], 8)
+                })
+                .as_slice()
+        })
+        .collect();
+    let coarse_y_by_reg: Vec<&[f64]> = (0..n_reg)
+        .map(|g| {
+            py.local_coarse_locks[g]
+                .get_or_init(|| {
+                    precompute_local_coarse_tilts(&py.seq, &tables.dna_coarse_copulas[g], 8)
+                })
+                .as_slice()
+        })
+        .collect();
 
     for g in 0..n_reg {
         let reg = tables.regimes[g];
@@ -2085,7 +2135,7 @@ pub fn evaluate_hybrid_pair_homology_prepared(
             &corridor_xy,
             &tx_x,
             &ty_y,
-            &coarse_x_by_reg[g],
+            coarse_x_by_reg[g],
             &tables,
             g,
             PRIOR_MEAN_LEN,
@@ -2100,7 +2150,7 @@ pub fn evaluate_hybrid_pair_homology_prepared(
             &corridor_yx,
             &tx_y,
             &ty_x,
-            &coarse_y_by_reg[g],
+            coarse_y_by_reg[g],
             &tables,
             g,
             PRIOR_MEAN_LEN,
@@ -2192,7 +2242,20 @@ pub fn evaluate_hybrid_pair_homology_prepared(
     };
 
     if compute_posteriors {
-        populate_hybrid_pair_posteriors_prepared(&mut res, &fwd_state, px, py, gc);
+        populate_hybrid_pair_posteriors_with_caches(
+            &mut res,
+            &fwd_state,
+            px,
+            py,
+            gc,
+            &tables,
+            &corridor_xy,
+            &corridor_yx,
+            &tx_x,
+            &ty_y,
+            &tx_y,
+            &ty_x,
+        );
         (res, None)
     } else {
         (res, Some(fwd_state))
@@ -2235,6 +2298,47 @@ pub fn populate_hybrid_pair_posteriors_prepared(
     let tx_y = TripletCache::for_x(py, &tables);
     let ty_x = TripletCache::for_y(px, &tables);
 
+    populate_hybrid_pair_posteriors_with_caches(
+        res,
+        state,
+        px,
+        py,
+        gc,
+        &tables,
+        &corridor_xy,
+        &corridor_yx,
+        &tx_x,
+        &ty_y,
+        &tx_y,
+        &ty_x,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_hybrid_pair_posteriors_with_caches(
+    res: &mut PairHomologyResult,
+    state: &PairForwardState,
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    gc: &GeneticCode,
+    tables: &HybridGlobalTables,
+    corridor_xy: &CorridorBounds,
+    corridor_yx: &CorridorBounds,
+    tx_x: &TripletCache,
+    ty_y: &TripletCache,
+    tx_y: &TripletCache,
+    ty_x: &TripletCache,
+) {
+    let lx = px.seq.len();
+    let ly = py.seq.len();
+    if lx == 0 || ly == 0 || state.active_regimes.is_empty() {
+        res.fine_edges = Vec::new();
+        res.bubble_post_x = vec![0.0; lx];
+        res.bubble_post_y = vec![0.0; ly];
+        res.segments = Vec::new();
+        return;
+    }
+
     let n_emit = corridor_xy.emit_offset[lx];
     let mut post_fine_banded = vec![0.0f64; n_emit];
     let mut post_cod_banded = vec![0.0f64; n_emit];
@@ -2242,17 +2346,25 @@ pub fn populate_hybrid_pair_posteriors_prepared(
     let mut bubble_post_y = vec![0.0f64; ly];
 
     for &(g, wn) in &state.active_regimes {
-        let coarse_x = precompute_local_coarse_tilts(&px.seq, &tables.dna_coarse_copulas[g], 8);
-        let coarse_y = precompute_local_coarse_tilts(&py.seq, &tables.dna_coarse_copulas[g], 8);
+        let coarse_x = px.local_coarse_locks[g]
+            .get_or_init(|| {
+                precompute_local_coarse_tilts(&px.seq, &tables.dna_coarse_copulas[g], 8)
+            })
+            .as_slice();
+        let coarse_y = py.local_coarse_locks[g]
+            .get_or_init(|| {
+                precompute_local_coarse_tilts(&py.seq, &tables.dna_coarse_copulas[g], 8)
+            })
+            .as_slice();
 
         let fb_xy = run_hybrid_fb_corridor(
             px,
             py,
-            &corridor_xy,
-            &tx_x,
-            &ty_y,
-            &coarse_x,
-            &tables,
+            corridor_xy,
+            tx_x,
+            ty_y,
+            coarse_x,
+            tables,
             g,
             PRIOR_MEAN_LEN,
             true,
@@ -2260,11 +2372,11 @@ pub fn populate_hybrid_pair_posteriors_prepared(
         let fb_yx = run_hybrid_fb_corridor(
             py,
             px,
-            &corridor_yx,
-            &tx_y,
-            &ty_x,
-            &coarse_y,
-            &tables,
+            corridor_yx,
+            tx_y,
+            ty_x,
+            coarse_y,
+            tables,
             g,
             PRIOR_MEAN_LEN,
             true,
@@ -2330,6 +2442,14 @@ pub fn populate_hybrid_pair_posteriors_prepared(
     }
 
     res.est_f_shared = (2.0 * sum_fine / ((lx + ly) as f64)).clamp(0.02, 1.0);
+    res.segments = crate::transducer::extract_multiscale_segments(
+        &px.seq,
+        &py.seq,
+        &fine_edges,
+        &bubble_post_x,
+        &bubble_post_y,
+        gc,
+    );
     fine_edges.shrink_to_fit();
     res.fine_edges = fine_edges;
     res.bubble_post_x = bubble_post_x;

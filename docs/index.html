@@ -1434,7 +1434,7 @@
       <section class="landing-hero">
         <div style="display:flex; flex-direction:column; justify-content:space-between; gap:18px;">
           <div>
-            <div class="landing-eyebrow">SQUINT // KRAFT-TIGHT 5-STATE TRANSDUCER WEBASSEMBLY WORKBENCH</div>
+            <div class="landing-eyebrow">SQUINT // KRAFT-TIGHT 7-STATE TRANSDUCER WEBASSEMBLY WORKBENCH</div>
             <h1 class="landing-title">
               Parameter-Free Multi-Scale Sequence Homology, Abstention &amp; Provenance via MDL
             </h1>
@@ -1622,6 +1622,17 @@
                 <option value="codon">Codon (61 Sense Codons)</option>
                 <option value="protein">Protein (20 Amino Acids)</option>
                 <option value="dna">Nucleotide (4-Letter DNA)</option>
+                <option value="hybrid">Hybrid (Coding/Non-Coding Codon+DNA)</option>
+              </select>
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; font-weight:600; color:var(--ink-secondary);">
+              <span>Genetic Code:</span>
+              <select id="s0GcodeSelect" class="clean-select" style="padding:4px 8px; font-size:12.5px; font-weight:600;" onchange="onStage0SettingChange()">
+                <option value="auto">Auto (Table 1 / 4)</option>
+                <option value="1">Table 1 — Standard</option>
+                <option value="2">Table 2 — Vertebrate Mito</option>
+                <option value="4">Table 4 — Mold/Protozoan Mito</option>
+                <option value="11">Table 11 — Bacterial/Plastid</option>
               </select>
             </label>
             <label style="display:inline-flex; align-items:center; gap:6px; font-size:12.5px; font-weight:600; color:var(--ink-secondary); cursor:pointer;">
@@ -2008,7 +2019,7 @@
         </div>
         <div style="padding:16px 22px; display:flex; flex-direction:column; gap:12px;">
           <div style="font-size:12.5px; color:var(--ink-secondary); line-height:1.45;">
-            Marginal Inside&ndash;Outside ancestral state reconstruction across the SQUINT guide tree. Clade-local modules remain strictly scoped to their clade (<code>-</code> outside descendants), codon sites optimize branch lengths &amp; &omega;, and unaligned <em>Horizon Bubbles</em> are summarized by non-positional biophysical compositions and charges across internal splits.
+            Marginal Inside&ndash;Outside ancestral state reconstruction across the SQUINT guide tree. Clade-local modules remain strictly scoped to their clade (<code>.</code> / <code>...</code> outside descendants, distinct from in-clade gaps <code>-</code> / <code>---</code>), codon sites optimize branch lengths &amp; synonymous/nonsynonymous ratio (<code>syn_ratio</code>), and unaligned <em>Horizon Bubbles</em> are summarized by non-positional biophysical compositions and charges (or GC/purine for DNA) across internal splits.
           </div>
           <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:10px; align-items:end;">
             <div style="display:flex; flex-direction:column; gap:4px;">
@@ -2206,7 +2217,7 @@
               <span class="help-card-tag">ΔL_hom &gt; 0 nats Decision Boundary</span>
             </div>
             <div class="help-card-body">
-              Unaligned cohorts are partitioned into connected homology components (<i>K</i> &ge; 1) strictly where pairwise 5-state Forward-Backward coding beats independent encoding (&Delta;<i>L</i><sub>hom</sub> &gt; 0 nats). In <code>--mode codon</code>, +1/+2 nt frameshifts are repaired when repair achieves strict cohort MDL savings. Each component with <i>m</i> &ge; 2 sequences builds an evolutionary-distance BioNJ guide tree.
+              Unaligned cohorts are partitioned into connected homology components (<i>K</i> &ge; 1) strictly where pairwise 7-state Forward-Backward coding beats independent encoding (&Delta;<i>L</i><sub>hom</sub> &gt; 0 nats). In <code>--mode codon</code>, +1/+2 nt frameshifts are repaired when repair achieves strict cohort MDL savings. Each component with <i>m</i> &ge; 2 sequences builds an evolutionary-distance BioNJ guide tree.
             </div>
             <div class="help-formula">Connected iff ΔL_hom(X, Y) = L₀(X) + L₀(Y) − L_joint(X, Y) &gt; 0 nats</div>
           </div>
@@ -2252,7 +2263,7 @@
                 <span class="help-card-tag">Kraft Equality Σ P = 1</span>
               </div>
               <div class="help-card-body">
-                Standard pair-HMM heuristics miscalibrate when restricted to a diagonal band. SQUINT normalizes its 5-state transducer (<code>Match</code>, <code>Del</code>, <code>Ins</code>, <code>UnalignedX</code>, <code>UnalignedY</code>) by the exact unbanded partition <i>Z</i><sub>path</sub>(<i>L<sub>X</sub></i>, <i>L<sub>Y</sub></i>) and exact single-impulse active-band DP.
+                Standard pair-HMM heuristics miscalibrate when restricted to a diagonal band. SQUINT normalizes its 7-state pairwise transducer (<code>Match</code>, <code>Del</code>, <code>Ins</code>, <code>UnalignedX</code>, <code>UnalignedY</code>, <code>BubbleX</code>, <code>BubbleY</code>) by the exact unbanded partition <i>Z</i><sub>path</sub>(<i>L<sub>X</sub></i>, <i>L<sub>Y</sub></i>) and exact single-impulse active-band DP.
               </div>
               <div class="help-formula">ΔL_pair = −ln Z_joint(X, Y) adjusted to L₀(X) + L₀(Y) (nats)</div>
             </div>
@@ -2270,13 +2281,13 @@
 
             <div class="help-card" data-help-item>
               <div class="help-card-header">
-                <span class="help-card-title">Elias–Rissanen Universal Integer Code</span>
-                <span class="help-card-tag">Exact Parameter-Free Lengths</span>
+                <span class="help-card-title">Geometric &amp; Universal Length Coding</span>
+                <span class="help-card-tag">Exact Kraft-Tight Priors</span>
               </div>
               <div class="help-card-body">
-                Sequence lengths, indel lengths, and gap coordinates are billed in natural units (nats) under an exact universal integer prior whose discrete survival differences telescope to 1.000000000000 identically.
+                Sequence lengths in the pair transducer are billed under a geometric length prior (mean 350 tokens) normalized across all paths, while indel counts and auxiliary metadata use the parameter-free Elias–Rissanen universal integer code whose discrete probabilities sum identically to 1.0.
               </div>
-              <div class="help-formula">p_N(n) = (ln 2 / 2)·[1/ln(n+1) − 1/ln(n+2)], Σ_{n≥0} p_N(n) = 1</div>
+              <div class="help-formula">p_geom(L) = (1 − q)·q^L (mean = 350) • p_ER(n) = (ln 2 / 2)·[1/ln(n+1) − 1/ln(n+2)]</div>
             </div>
           </div>
         </div>
@@ -2559,17 +2570,31 @@
       N: ['A', 'C', 'G', 'T'], '?': ['A', 'C', 'G', 'T'],
     };
 
+    function activeGeneticCodeMap() {
+      const ledger = (typeof alignPayload !== 'undefined' && alignPayload && alignPayload.ledger) ? alignPayload.ledger : null;
+      const gcodeId = (ledger && ledger.genetic_code_id) ? Number(ledger.genetic_code_id)
+        : ((ledger && ledger.mito_tga_trp) || (typeof stage0Data !== 'undefined' && stage0Data && stage0Data.mito_tga_trp)) ? 4 : 1;
+      if (gcodeId === 2) {
+        return { ...GENETIC_CODE, TGA: 'W', ATA: 'M', AGA: '*', AGG: '*' };
+      }
+      if (gcodeId === 4) {
+        return { ...GENETIC_CODE, TGA: 'W' };
+      }
+      return GENETIC_CODE;
+    }
+
     function translateCodonToken(tok) {
       const c = String(tok || '').trim().toUpperCase().replace(/U/g, 'T');
       if (c.length !== 3) return 'X';
-      if (GENETIC_CODE[c]) return GENETIC_CODE[c];
+      const gc = activeGeneticCodeMap();
+      if (gc[c]) return gc[c];
       const b0 = IUPAC_NT_BASES[c[0]], b1 = IUPAC_NT_BASES[c[1]], b2 = IUPAC_NT_BASES[c[2]];
       if (!b0 || !b1 || !b2) return 'X';
       let aa = null;
       for (const n0 of b0) {
         for (const n1 of b1) {
           for (const n2 of b2) {
-            const cur = GENETIC_CODE[n0 + n1 + n2];
+            const cur = gc[n0 + n1 + n2];
             if (!cur) return 'X';
             if (aa === null) aa = cur;
             else if (cur !== aa) return 'X';
@@ -2728,9 +2753,11 @@
     let currentPresetId = 'cd2';
     let currentRawText = '';
     let currentExplicitMode = 'auto';
+    let currentExplicitGcode = 'auto';
 
     let stage0Data = null;
     let alignPayload = null;
+    let workerArchiveLoaded = false;
     let activeCompIdx = 0;
     let stageRuntimeMs = { stage0: 0, stage1: 0, stage2: 0 };
 
@@ -2771,6 +2798,10 @@
       if (worker) {
         try { worker.terminate(); } catch (_e) {}
       }
+      // Reject any queued calls from the terminated worker so awaiting UI promises never hang.
+      for (const [, p] of pendingCalls) {
+        try { p.reject(new Error('WASM Worker restarted')); } catch (_e) {}
+      }
       pendingCalls.clear();
       workerBusy = false;
       worker = new Worker('./worker.js', { type: 'module' });
@@ -2782,6 +2813,10 @@
           workerBusy = pendingCalls.size > 0;
           updateTopProgress();
           if (msg.type === 'error') {
+            if (msg.wasmTrap) {
+              workerArchiveLoaded = false;
+              spawnWorker();
+            }
             reject(new Error(msg.error || 'WASM Worker Error'));
           } else {
             resolve(msg);
@@ -2789,10 +2824,18 @@
         }
       };
       worker.onerror = (ev) => {
+        const msg = ev?.message || 'WASM Worker crashed or failed to load';
+        workerArchiveLoaded = false;
+        for (const [, p] of pendingCalls) {
+          p.reject(new Error(msg));
+        }
+        pendingCalls.clear();
         workerBusy = false;
         updateTopProgress();
         setEngineLed('error', 'Worker Error');
         console.error('Worker error:', ev);
+        // Respawn cleanly on subsequent tick so the workbench recovers automatically.
+        setTimeout(() => { spawnWorker(); }, 50);
       };
       setEngineLed('amber', 'Booting WASM…');
       return callWorker({ type: 'init' }).then(() => {
@@ -2817,7 +2860,9 @@
     function abortRunningWorkerIfBusy() {
       if (!workerBusy) return;
       for (const [, p] of pendingCalls) {
-        p.reject(new Error('Aborted by newer analysis request'));
+        const err = new Error('Aborted by newer analysis request');
+        err.isAborted = true;
+        p.reject(err);
       }
       pendingCalls.clear();
       spawnWorker();
@@ -3070,10 +3115,13 @@
       currentPresetId = id;
       currentDatasetLabel = c.file.split('/').pop();
       currentExplicitMode = c.mode || 'auto';
+      currentExplicitGcode = c.gcode || 'auto';
       const sel = document.getElementById('sampleSelect');
       if (sel) sel.value = id;
       const modeSel = document.getElementById('s0ModeSelect');
       if (modeSel) modeSel.value = currentExplicitMode;
+      const gcSel = document.getElementById('s0GcodeSelect');
+      if (gcSel) gcSel.value = currentExplicitGcode;
       const dedupChk = document.getElementById('chkDeduplicateTaxa');
       if (dedupChk) dedupChk.checked = false;
 
@@ -3101,9 +3149,12 @@
       currentPresetId = '__custom__';
       currentDatasetLabel = label;
       currentExplicitMode = explicitMode;
+      currentExplicitGcode = 'auto';
       setCustomDropdownLabel(label);
       const modeSel = document.getElementById('s0ModeSelect');
       if (modeSel) modeSel.value = explicitMode;
+      const gcSel = document.getElementById('s0GcodeSelect');
+      if (gcSel) gcSel.value = 'auto';
       const dedupChk = document.getElementById('chkDeduplicateTaxa');
       if (dedupChk) dedupChk.checked = false;
 
@@ -3163,8 +3214,19 @@
         const msg = await callWorker({ type: 'load_hnex', hnexText });
         document.getElementById('tabStage1')?.classList.remove('running');
         alignPayload = JSON.parse(msg.jsonStr);
+        workerArchiveLoaded = true;
         stageRuntimeMs.stage1 = msg.wallMs || 0;
         stageRuntimeMs.stage2 = 0;
+        // Sync UI mode & genetic code selectors with the loaded archive metadata
+        const archMode = String(alignPayload?.ledger?.mode || 'auto').toLowerCase();
+        const archGcodeId = alignPayload?.ledger?.genetic_code_id;
+        const archGcode = (archGcodeId && archGcodeId !== 1) ? String(archGcodeId) : 'auto';
+        currentExplicitMode = archMode;
+        currentExplicitGcode = archGcode;
+        const modeSel = document.getElementById('s0ModeSelect');
+        if (modeSel) modeSel.value = archMode;
+        const gcSel = document.getElementById('s0GcodeSelect');
+        if (gcSel) gcSel.value = archGcode;
         // For multi-megabyte precomputed archives (e.g. 850-mammal TOGA2 cohorts), synthesize Stage 0 summary
         // directly from the parsed ledger in O(N) instead of re-running a heavy Fixed-Share M0 scan on the main load path
         if (hnexText.length > 400000 && alignPayload?.ledger?.components) {
@@ -3172,7 +3234,7 @@
           stage0Data = buildFastStage0FromLedger(alignPayload.ledger);
           stageRuntimeMs.stage0 = performance.now() - t0s;
         } else {
-          const s0Msg = await callWorker({ type: 'inspect_stage0', inputText: hnexText, mode: 'auto', deduplicate: false });
+          const s0Msg = await callWorker({ type: 'inspect_stage0', inputText: hnexText, mode: archMode, deduplicate: false, gcode: archGcode });
           stage0Data = JSON.parse(s0Msg.jsonStr);
           stageRuntimeMs.stage0 = s0Msg.wallMs || 0;
         }
@@ -3264,6 +3326,8 @@
           const ledger = parsed.ledger || (parsed.components && parsed.num_homology_components !== undefined ? parsed : null);
           if (ledger && Array.isArray(ledger.components)) {
             abortRunningWorkerIfBusy();
+            await callWorker({ type: 'clear_cache' }).catch(() => {});
+            workerArchiveLoaded = false;
             currentDatasetLabel = cleanLabel;
             setCustomDropdownLabel(cleanLabel);
             const recFasta = ledger.components
@@ -3280,10 +3344,9 @@
                   horizon_fasta_by_comp: ledger.components.map(c => c.aligned_fasta),
                 };
             if (recFasta) {
-              await runStage0Now(true);
-            } else {
-              onAlignPayloadLoaded(true);
+              await runStage0Now(false);
             }
+            onAlignPayloadLoaded(true);
             return;
           }
         } catch (_e) {}
@@ -3376,11 +3439,28 @@
     }
 
     function buildCorsRelayUrl(targetUrl) {
+      let sanitized = String(targetUrl || '');
       const tpl = getActiveCorsRelayTemplate();
-      if (tpl.includes('{url}')) {
-        return tpl.replace('{url}', encodeURIComponent(targetUrl));
+      const usingDefaultPublicRelay = (tpl === DEFAULT_CORS_RELAY_URL);
+      if (usingDefaultPublicRelay) {
+        // On public third-party relays, strip fragments and credential/signature query parameters
+        // while preserving benign public bio-API parameters (e.g., NCBI E-utilities efetch queries).
+        try {
+          const u = new URL(sanitized);
+          u.hash = '';
+          const sensitiveKey = /^(token|access_token|auth|api_?key|key|secret|sig|signature|x-amz-.*|x-goog-.*|sv|se|sp|sr|st|spr)$/i;
+          for (const k of Array.from(u.searchParams.keys())) {
+            if (sensitiveKey.test(k)) {
+              u.searchParams.delete(k);
+            }
+          }
+          sanitized = u.toString();
+        } catch (_e) {}
       }
-      return tpl + encodeURIComponent(targetUrl);
+      if (tpl.includes('{url}')) {
+        return tpl.replace('{url}', encodeURIComponent(sanitized));
+      }
+      return tpl + encodeURIComponent(sanitized);
     }
 
     function isLikelyCorsOrNetworkError(err) {
@@ -3475,13 +3555,32 @@
     window.canonicalizeRemoteUrl = canonicalizeRemoteUrl;
 
     async function decodePayloadBuffer(arrayBuf, label, contentType) {
+      const MAX_PAYLOAD_BYTES = 128 * 1024 * 1024;
       const bytes = new Uint8Array(arrayBuf);
+      if (bytes.byteLength > MAX_PAYLOAD_BYTES) {
+        throw new Error(`Input exceeds the ${MAX_PAYLOAD_BYTES / (1024 * 1024)} MiB browser safety limit.`);
+      }
       const isGzipMagic = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
       const isGzipHint = isGzipMagic || /\.gz$/i.test(label || '') || /gzip/i.test(contentType || '');
       if (isGzipMagic && typeof DecompressionStream !== 'undefined') {
         const ds = new DecompressionStream('gzip');
-        const decompressed = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer();
-        return new TextDecoder('utf-8').decode(decompressed);
+        const reader = new Blob([bytes]).stream().pipeThrough(ds).getReader();
+        const chunks = [];
+        let total = 0;
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_PAYLOAD_BYTES) {
+            try { await reader.cancel(); } catch (_e) {}
+            throw new Error(`Decompressed gzip payload exceeds the ${MAX_PAYLOAD_BYTES / (1024 * 1024)} MiB browser safety limit.`);
+          }
+          chunks.push(value);
+        }
+        const merged = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+        return new TextDecoder('utf-8').decode(merged);
       }
       if (isGzipMagic && typeof DecompressionStream === 'undefined') {
         throw new Error('This browser does not support built-in gzip decompression (DecompressionStream). Please decompress locally and upload.');
@@ -3808,6 +3907,7 @@
     // =========================================================================
     window.onStage0SettingChange = async function() {
       currentExplicitMode = document.getElementById('s0ModeSelect')?.value || 'auto';
+      currentExplicitGcode = document.getElementById('s0GcodeSelect')?.value || 'auto';
       flushAnalysisResults(1);
       await runStage0Now(false);
     };
@@ -3823,6 +3923,7 @@
           inputText: currentRawText,
           mode: currentExplicitMode,
           deduplicate: dedup,
+          gcode: currentExplicitGcode,
         });
         t0btn?.classList.remove('running');
         stage0Data = JSON.parse(res.jsonStr);
@@ -3835,6 +3936,7 @@
         }
       } catch (err) {
         t0btn?.classList.remove('running');
+        if (err?.isAborted || /^Aborted by newer analysis request/.test(String(err?.message || ''))) return;
         setEngineLed('error', 'Stage 0 Error');
         alert('Stage 0 QA Error: ' + (err?.message || err));
       }
@@ -3854,10 +3956,89 @@
       return stage0Data && stage0Data.taxa.every(t => t.admitted);
     }
 
-    function extractAllRawRecordsFromText(txt) {
-      // Reconstruct curated FASTA only when subset of Stage 0 taxa are unchecked
-      if (allTaxaAdmitted()) return txt;
-      const lines = txt.split(/\r?\n/);
+    function parseRawRecordsAnyFormat(txt) {
+      const cleaned = String(txt || '').replace(/^\uFEFF/, '');
+      const trimmed = cleaned.trimStart();
+      // 1. NEXUS MATRIX block
+      if (/^#NEXUS/i.test(trimmed)) {
+        const noComments = trimmed.replace(/\[[^\]]*\]/g, '');
+        const m = noComments.match(/\bMATRIX\b([\s\S]*?);/i);
+        if (m) {
+          const order = [];
+          const seqMap = new Map();
+          for (const rawLine of m[1].split(/\r\n|\r|\n/)) {
+            const s = rawLine.trim();
+            if (!s) continue;
+            const tok = s.match(/^('(?:''|[^'])*'|"(?:""|[^"])*"|\S+)\s+([\s\S]+)$/);
+            if (!tok) continue;
+            let id = tok[1];
+            if ((id.startsWith("'") && id.endsWith("'")) || (id.startsWith('"') && id.endsWith('"'))) {
+              id = id.slice(1, -1).replace(/''/g, "'");
+            }
+            const chunk = tok[2].replace(/\s+/g, '');
+            if (!seqMap.has(id)) {
+              order.push(id);
+              seqMap.set(id, []);
+            }
+            seqMap.get(id).push(chunk);
+          }
+          return order.map(id => ({ id, seq: seqMap.get(id).join('') }));
+        }
+      }
+      // 2. PHYLIP (sequential or interleaved)
+      if (!trimmed.startsWith('>')) {
+        const lines = trimmed.split(/\r\n|\r|\n/);
+        const firstIdx = lines.findIndex(l => l.trim().length > 0);
+        if (firstIdx >= 0) {
+          const hdr = lines[firstIdx].trim().split(/\s+/);
+          if (hdr.length >= 2 && /^\d+$/.test(hdr[0]) && /^\d+$/.test(hdr[1])) {
+            const ntax = parseInt(hdr[0], 10);
+            const nchar = parseInt(hdr[1], 10);
+            if (ntax > 0 && nchar > 0) {
+              const rest = lines.slice(firstIdx + 1).map(l => l.trim()).filter(Boolean);
+              const recs = [];
+              let isInterleaved = false;
+              if (rest.length >= ntax) {
+                const firstBlock = rest.slice(0, ntax);
+                const firstParsed = firstBlock.map(l => {
+                  const p = l.match(/^(\S+)\s+([\s\S]+)$/);
+                  return p ? { id: p[1], seq: p[2].replace(/\s+/g, '') } : null;
+                });
+                if (firstParsed.every(Boolean)) {
+                  const allShort = firstParsed.every(r => r.seq.length < nchar);
+                  if (allShort && rest.length > ntax) {
+                    isInterleaved = true;
+                    firstParsed.forEach(r => recs.push({ id: r.id, seq: [r.seq] }));
+                    for (let k = ntax; k < rest.length; k++) {
+                      const idx = (k - ntax) % ntax;
+                      recs[idx].seq.push(rest[k].replace(/\s+/g, ''));
+                    }
+                    return recs.map(r => ({ id: r.id, seq: r.seq.join('') }));
+                  }
+                }
+              }
+              if (!isInterleaved) {
+                let idx = 0;
+                for (let t = 0; t < ntax && idx < rest.length; t++) {
+                  const p = rest[idx].match(/^(\S+)\s+([\s\S]*)$/);
+                  if (!p) break;
+                  const id = p[1];
+                  let seq = p[2].replace(/\s+/g, '');
+                  idx++;
+                  while (seq.length < nchar && idx < rest.length) {
+                    seq += rest[idx].replace(/\s+/g, '');
+                    idx++;
+                  }
+                  recs.push({ id, seq });
+                }
+                if (recs.length === ntax) return recs;
+              }
+            }
+          }
+        }
+      }
+      // 3. FASTA
+      const lines = trimmed.split(/\r\n|\r|\n/);
       const recs = [];
       let curId = null;
       let buf = [];
@@ -3873,6 +4054,13 @@
         }
       }
       if (curId !== null) recs.push({ id: curId, seq: buf.join('') });
+      return recs;
+    }
+
+    function extractAllRawRecordsFromText(txt) {
+      // Reconstruct curated FASTA whenever a subset of Stage 0 taxa are unchecked or deduplicated
+      if (allTaxaAdmitted()) return txt;
+      const recs = parseRawRecordsAnyFormat(txt);
       if (recs.length === stage0Data.taxa.length) {
         return stage0Data.taxa
           .filter(t => t.admitted)
@@ -3904,8 +4092,15 @@
       document.getElementById('s0MetricL0Sub').textContent = `Nats under causal M₀ null (${stageRuntimeMs.stage0.toFixed(0)} ms)`;
       document.getElementById('s0MetricRepeat').textContent = `${(s.mean_repeat_weight * 100).toFixed(1)}%`;
       document.getElementById('s0MetricRepeatSub').textContent = 'Mean Fixed-Share tandem repeat weight';
-      document.getElementById('s0MetricRegime').textContent = s.mode + (s.mito_tga_trp ? ' (Mito)' : '');
-      document.getElementById('s0MetricRegimeSub').textContent = s.mito_tga_trp ? 'TGA → Trp genetic code detected' : 'Universal first-principles kernel';
+      const gcodeId = s.genetic_code_id || (s.mito_tga_trp ? 4 : 1);
+      const gcodeBadge = gcodeId === 2 ? ' (Vert-Mito #2)' : (gcodeId === 4 ? ' (Mito #4)' : (gcodeId === 11 ? ' (Bact #11)' : ''));
+      const gcodeDesc = gcodeId === 2
+        ? 'NCBI Table 2 (Vertebrate Mito: TGA=Trp, ATA=Met, AGA/AGG=Stop)'
+        : (gcodeId === 4
+            ? 'NCBI Table 4 (Mold/Protozoan Mito: TGA=Trp)'
+            : (gcodeId === 11 ? 'NCBI Table 11 (Bacterial/Archaeal/Plastid)' : 'Universal first-principles kernel'));
+      document.getElementById('s0MetricRegime').textContent = s.mode + (s.mode === 'Codon' ? gcodeBadge : '');
+      document.getElementById('s0MetricRegimeSub').textContent = s.mode === 'Codon' ? gcodeDesc : 'Universal first-principles kernel';
       document.getElementById('s0ColCompHeader').textContent = s.mode === 'Protein' ? 'Mean Hydro' : 'GC %';
 
       document.getElementById('s0CntAll').textContent = String(s.taxa.length);
@@ -4066,6 +4261,7 @@
         return;
       }
       const inputToAlign = stage0Data ? extractAllRawRecordsFromText(currentRawText) : currentRawText;
+      const dedup = Boolean(document.getElementById('chkDeduplicateTaxa')?.checked);
       const evalRef = Boolean(document.getElementById('chkEvalRef')?.checked) && allTaxaAdmitted();
       const s1Btn = document.getElementById('tabStage1');
       s1Btn?.classList.add('running');
@@ -4075,14 +4271,18 @@
           inputText: inputToAlign,
           mode: currentExplicitMode,
           evalRef,
+          deduplicate: dedup && allTaxaAdmitted(),
+          gcode: currentExplicitGcode,
         });
         s1Btn?.classList.remove('running');
         alignPayload = JSON.parse(res.jsonStr);
+        workerArchiveLoaded = true;
         stageRuntimeMs.stage1 = res.wallMs || 0;
         stageRuntimeMs.stage2 = 0;
         onAlignPayloadLoaded(landOnStage2);
       } catch (err) {
         s1Btn?.classList.remove('running');
+        if (err?.isAborted || /^Aborted by newer analysis request/.test(String(err?.message || ''))) return;
         setEngineLed('error', 'Alignment Error');
         alert('SQUINT WASM Alignment Error: ' + (err?.message || err));
       }
@@ -4624,12 +4824,16 @@
         hbWrap.style.display = 'block';
         document.getElementById('s1DrawerBubblesList').innerHTML = hbs.map(hb => {
           const bIdx = comp.horizon_bubbles.indexOf(hb);
+          const isDnaBubble = hb.delta_gc !== undefined && hb.delta_gc !== null;
+          const compStr = isDnaBubble
+            ? `ΔGC ${hb.delta_gc >= 0 ? '+' : ''}${(hb.delta_gc * 100).toFixed(1)}% • ΔPurine ${(hb.delta_purine || 0) >= 0 ? '+' : ''}${((hb.delta_purine || 0) * 100).toFixed(1)}%`
+            : `ΔHydro ${hb.delta_hydropathy >= 0 ? '+' : ''}${hb.delta_hydropathy.toFixed(2)} • ΔCharge ${hb.delta_charge >= 0 ? '+' : ''}${hb.delta_charge.toFixed(2)}`;
           return `<div class="help-card" style="cursor:pointer;" onclick="closeDrawer('s1DrawerBackdrop'); jumpAndOpenHorizonBubble(${bIdx});">
             <div class="help-card-header">
               <span class="help-card-title">${escapeHtml(hb.dominant_biophys_class || 'Horizon Bubble')}</span>
               <span class="badge purple">Macro-PRIME ${hb.macro_biophys_gain_nats >= 0 ? '+' : ''}${hb.macro_biophys_gain_nats.toFixed(2)} nats</span>
             </div>
-            <div class="help-card-body">${hb.left_clade_size}×${hb.right_clade_size} clades • ${hb.left_col_span} vs ${hb.right_col_span} local cols • ΔHydro ${hb.delta_hydropathy >= 0 ? '+' : ''}${hb.delta_hydropathy.toFixed(2)} • ΔCharge ${hb.delta_charge >= 0 ? '+' : ''}${hb.delta_charge.toFixed(2)}</div>
+            <div class="help-card-body">${hb.left_clade_size}×${hb.right_clade_size} clades • ${hb.left_col_span} vs ${hb.right_col_span} local cols • ${compStr}</div>
           </div>`;
         }).join('');
       } else if (hbWrap) {
@@ -4651,6 +4855,9 @@
       populateSubsetControls();
       document.getElementById('subCompSelect').value = String(comp.component_id);
       populateSubsetCladeOptions();
+      document.getElementById('subCladeSelect').value = '';
+      document.getElementById('subTaxaInput').value = '';
+      document.getElementById('subRegionInput').value = '';
       if (!node.is_leaf) {
         document.getElementById('subCladeSelect').value = node.label;
       } else {
@@ -5137,9 +5344,14 @@
         </div>`;
         return;
       }
-      box.innerHTML = hbs.slice(0, 80).map((hb, idx) => {
+      const maxCards = 80;
+      const cardsHtml = hbs.slice(0, maxCards).map((hb, idx) => {
         const span = getBubbleColSpan(comp, hb);
         const cls = hb.dominant_biophys_class || 'Macro Biophysical Region';
+        const isDnaBubble = hb.delta_gc !== undefined && hb.delta_gc !== null;
+        const metricTxt = isDnaBubble
+          ? `ΔGC=${hb.delta_gc >= 0 ? '+' : ''}${(hb.delta_gc * 100).toFixed(1)}% • ΔPurine=${(hb.delta_purine || 0) >= 0 ? '+' : ''}${((hb.delta_purine || 0) * 100).toFixed(1)}%`
+          : `ΔHydro=${hb.delta_hydropathy >= 0 ? '+' : ''}${hb.delta_hydropathy.toFixed(2)} • ΔCharge=${hb.delta_charge >= 0 ? '+' : ''}${hb.delta_charge.toFixed(2)}`;
         return `<article class="bubble-card" onclick="jumpAndOpenHorizonBubble(${idx})">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
             <span class="badge purple">Bubble #${idx + 1} • ${escapeHtml(cls)}</span>
@@ -5149,10 +5361,14 @@
             Merge Step #${hb.tree_merge_step} (Split Node #${hb.split_node_id}): ${hb.left_clade_size}×${hb.right_clade_size} clades
           </div>
           <div class="mono" style="font-size:11.5px; color:var(--ink-secondary); background:var(--bg-subtle); padding:6px 9px; border-radius:6px; border:1px solid var(--border);">
-            Local spans: ${hb.left_col_span} vs ${hb.right_col_span} cols • ΔHydro=${hb.delta_hydropathy >= 0 ? '+' : ''}${hb.delta_hydropathy.toFixed(2)} • ΔCharge=${hb.delta_charge >= 0 ? '+' : ''}${hb.delta_charge.toFixed(2)}${span ? ` • Cols ${span[0] + 1}..${span[1] + 1}` : ''}
+            Local spans: ${hb.left_col_span} vs ${hb.right_col_span} cols • ${metricTxt}${span ? ` • Cols ${span[0] + 1}..${span[1] + 1}` : ''}
           </div>
         </article>`;
       }).join('');
+      const truncNotice = hbs.length > maxCards
+        ? `<div style="grid-column:1 / -1; text-align:center; padding:12px; font-size:12px; color:var(--ink-secondary); background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px;">Showing first ${maxCards} of ${hbs.length} Horizon Bubbles (export JSON or .hnex for the complete list).</div>`
+        : '';
+      box.innerHTML = cardsHtml + truncNotice;
     }
 
     window.jumpAndOpenHorizonBubble = function(bubbleIdx) {
@@ -5185,8 +5401,11 @@
           <div class="verdict-desc">At merge step #${hb.tree_merge_step}, fine 1-to-1 matching between the ${hb.left_clade_size}-taxon left clade and ${hb.right_clade_size}-taxon right clade fell below P_fine = 0.50. Rather than forcing unalignable gaps, SQUINT preserved clade-local spans (${hb.left_col_span} vs ${hb.right_col_span} cols) and evaluated 6-class biophysical conservation.</div>
           <div class="drawer-stat-grid">
             <div class="drawer-stat-cell"><div class="drawer-stat-lbl">Macro-PRIME</div><div class="drawer-stat-val" style="color:${hb.macro_biophys_gain_nats > 0 ? 'var(--green)' : 'var(--ink-secondary)'};">${hb.macro_biophys_gain_nats >= 0 ? '+' : ''}${hb.macro_biophys_gain_nats.toFixed(2)}</div><div class="drawer-stat-sub">nats vs null</div></div>
-            <div class="drawer-stat-cell"><div class="drawer-stat-lbl">ΔHydropathy</div><div class="drawer-stat-val">${hb.delta_hydropathy >= 0 ? '+' : ''}${hb.delta_hydropathy.toFixed(3)}</div></div>
-            <div class="drawer-stat-cell"><div class="drawer-stat-lbl">ΔCharge</div><div class="drawer-stat-val">${hb.delta_charge >= 0 ? '+' : ''}${hb.delta_charge.toFixed(3)}</div></div>
+            ${(hb.delta_gc !== undefined && hb.delta_gc !== null)
+              ? `<div class="drawer-stat-cell"><div class="drawer-stat-lbl">ΔGC Content</div><div class="drawer-stat-val">${hb.delta_gc >= 0 ? '+' : ''}${(hb.delta_gc * 100).toFixed(1)}%</div></div>
+                 <div class="drawer-stat-cell"><div class="drawer-stat-lbl">ΔPurine (A+G)</div><div class="drawer-stat-val">${(hb.delta_purine || 0) >= 0 ? '+' : ''}${((hb.delta_purine || 0) * 100).toFixed(1)}%</div></div>`
+              : `<div class="drawer-stat-cell"><div class="drawer-stat-lbl">ΔHydropathy</div><div class="drawer-stat-val">${hb.delta_hydropathy >= 0 ? '+' : ''}${hb.delta_hydropathy.toFixed(3)}</div></div>
+                 <div class="drawer-stat-cell"><div class="drawer-stat-lbl">ΔCharge</div><div class="drawer-stat-val">${hb.delta_charge >= 0 ? '+' : ''}${hb.delta_charge.toFixed(3)}</div></div>`}
             <div class="drawer-stat-cell"><div class="drawer-stat-lbl">Aligned Span</div><div class="drawer-stat-val">${span ? `${span[0] + 1}..${span[1] + 1}` : 'Local'}</div></div>
           </div>
         </div>
@@ -5214,7 +5433,8 @@
       document.getElementById('s2DrawerSub').textContent = `Component #${comp.component_id} • Column ${colIdx + 1} / ${comp.num_columns}`;
       document.getElementById('s2DrawerTitle').textContent = `Column #${colIdx + 1} Provenance`;
 
-      const rowLines = comp.aligned_fasta.map(([id, s]) => {
+      const displayRows = alignPayload?.horizon_fasta_by_comp?.[activeCompIdx] || comp.aligned_fasta;
+      const rowLines = displayRows.map(([id, s]) => {
         const sl = s.slice(colIdx * step, (colIdx + 1) * step);
         const aa = (mode === 'Codon' && !/^[-.?~]+$/.test(sl)) ? ` (${translateCodonToken(sl)})` : '';
         return `<tr><td class="mono" style="font-weight:600;">${escapeHtml(id)}</td><td class="mono">${escapeHtml(sl)}${escapeHtml(aa)}</td></tr>`;
@@ -5582,7 +5802,7 @@
           detailWrap.innerHTML = `
             <div style="font-size:12px; color:var(--ink-secondary); display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px;">
               <span><strong>Selected Node:</strong> <code>${escapeHtml(node.label)}</code> &bull; Newick TL=${rep.tree_length.toFixed(4)}</span>
-              <span>${previewMode === 'global-core' ? 'GlobalCore columns only' : 'Full scale-aware MAP (clade-absent sites = -)'}</span>
+              <span>${previewMode === 'global-core' ? 'GlobalCore columns only' : 'Full scale-aware MAP (clade-absent sites = . / ..., in-clade gaps = - / ---)'}</span>
             </div>
             <pre class="aln-pre" style="max-height:110px; white-space:pre-wrap; word-break:break-all;">&gt;${escapeHtml(node.label)}_comp${rep.component_id}
 ${escapeHtml(seqStr)}</pre>
@@ -5603,6 +5823,7 @@ ${escapeHtml(seqStr)}</pre>
         if (!bubbles.length) {
           bubbleWrap.innerHTML = `<div style="font-size:12px; color:var(--ink-secondary);">No unaligned Horizon Bubbles detected in Comp #${rep.component_id}.</div>`;
         } else {
+          const isDnaMode = rep.mode === 'Dna' || rep.mode === 'Hybrid';
           bubbleWrap.innerHTML = `
             <div style="font-size:12px; font-weight:600; color:var(--ink-secondary); margin-bottom:6px;">Horizon Bubble Non-Positional Ancestral Profiles (Unaligned Modules)</div>
             <div class="table-wrap" style="border:1px solid var(--border); border-radius:8px;">
@@ -5613,8 +5834,8 @@ ${escapeHtml(seqStr)}</pre>
                     <th>Split Node</th>
                     <th style="text-align:right;">Clades (L/R)</th>
                     <th style="text-align:right;">Mean Len (L / R)</th>
-                    <th style="text-align:right;">Mean Hydro (L / R)</th>
-                    <th style="text-align:right;">Mean Charge (L / R)</th>
+                    <th style="text-align:right;">${isDnaMode ? 'Mean GC (L / R)' : 'Mean Hydro (L / R)'}</th>
+                    <th style="text-align:right;">${isDnaMode ? 'ΔGC / ΔPurine' : 'Mean Charge (L / R)'}</th>
                     <th>Biophys Class</th>
                     <th style="text-align:right;">Macro Gain</th>
                   </tr>
@@ -5625,8 +5846,8 @@ ${escapeHtml(seqStr)}</pre>
                     <td><code>${escapeHtml(b.split_label)}</code></td>
                     <td style="text-align:right;">${b.left_clade_size} / ${b.right_clade_size}</td>
                     <td style="text-align:right;">${b.left_mean_len.toFixed(1)} / ${b.right_mean_len.toFixed(1)}</td>
-                    <td style="text-align:right;">${b.left_mean_hydro.toFixed(2)} / ${b.right_mean_hydro.toFixed(2)}</td>
-                    <td style="text-align:right;">${b.left_mean_charge.toFixed(2)} / ${b.right_mean_charge.toFixed(2)}</td>
+                    <td style="text-align:right;">${isDnaMode ? `${((b.left_mean_gc || 0) * 100).toFixed(1)}% / ${((b.right_mean_gc || 0) * 100).toFixed(1)}%` : `${b.left_mean_hydro.toFixed(2)} / ${b.right_mean_hydro.toFixed(2)}`}</td>
+                    <td style="text-align:right;">${isDnaMode ? `${((b.delta_gc || 0) * 100).toFixed(1)}% / ${((b.delta_purine || 0) * 100).toFixed(1)}%` : `${b.left_mean_charge.toFixed(2)} / ${b.right_mean_charge.toFixed(2)}`}</td>
                     <td><code>${escapeHtml(b.dominant_biophys_class || '—')}</code></td>
                     <td style="text-align:right;">${b.macro_biophys_gain_nats.toFixed(2)} nats</td>
                   </tr>`).join('')}
@@ -5699,7 +5920,7 @@ ${escapeHtml(seqStr)}</pre>
       th{background:#EFECE6;font-size:11px;text-transform:uppercase;}</style></head><body>
       <div class="card"><div style="font-family:monospace;font-size:11px;color:#E04F16;font-weight:700;">SQUINT v0.1.0 • STANDALONE MDL DOSSIER</div>
       <h1 style="margin:6px 0 8px 0;font-size:22px;">${escapeHtml(currentDatasetLabel)}</h1>
-      <p style="color:#4A4945;">Mode: <strong>${escapeHtml(l.mode)}</strong> • Sequences: <strong>${l.num_sequences}</strong> • Homology Components: <strong>K = ${l.num_homology_components}</strong> • L₀ Null = <strong>${l.raw_null_cohort_nats.toFixed(1)} nats</strong> → L_prov = <strong>${l.provenance_cohort_nats.toFixed(1)} nats</strong> (saved <strong>+${l.net_cohort_gain_nats.toFixed(1)} nats</strong>, ${pct.toFixed(1)}%).</p></div>
+      <p style="color:#4A4945;">Mode: <strong>${escapeHtml(l.mode)}</strong> • Sequences: <strong>${l.num_sequences}</strong> • Homology Components: <strong>K = ${l.num_homology_components}</strong> • L₀ Null = <strong>${l.raw_null_cohort_nats.toFixed(1)} nats</strong> → L_prov = <strong>${l.provenance_cohort_nats.toFixed(1)} nats</strong> (saved <strong>${l.net_cohort_gain_nats >= 0 ? '+' : ''}${l.net_cohort_gain_nats.toFixed(1)} nats</strong>, ${pct.toFixed(1)}%).</p></div>
       <div class="card"><h2 style="font-size:15px;margin-top:0;">Component &amp; Multi-Scale Provenance Breakdown</h2>
       <table><thead><tr><th>Comp</th><th>Seqs</th><th>Cols</th><th>GlobalFine</th><th>CladeLocal</th><th>Private</th><th>Bubbles</th><th>Frameshifts</th><th>Mean P_core</th></tr></thead><tbody>${compRows}</tbody></table></div>
       ${treeSvg ? `<div class="card"><h2 style="font-size:15px;margin-top:0;">Guide Tree (Active Component)</h2>${treeSvg}</div>` : ''}
@@ -5726,15 +5947,40 @@ ${escapeHtml(seqStr)}</pre>
     };
     window.exportAlignedFastaFile = async (horizon) => {
       if (!alignPayload) return;
-      const msg = await callWorker({ type: 'export_fasta', distinguishHorizon: Boolean(horizon) });
       const base = currentDatasetLabel.replace(/\.[^.]+$/, '');
-      downloadBlob(`${base}.${horizon ? 'horizon' : 'aligned'}.fa`, msg.text, 'text/plain');
+      if (!workerArchiveLoaded) {
+        const comps = alignPayload.ledger?.components || [];
+        const multi = comps.length > 1;
+        const lines = [];
+        comps.forEach((c, idx) => {
+          const rows = (horizon && alignPayload.horizon_fasta_by_comp?.[idx]) || c.aligned_fasta || [];
+          for (const [id, seq] of rows) {
+            lines.push(multi ? `>${id} component=${c.component_id}\n${seq}\n` : `>${id}\n${seq}\n`);
+          }
+        });
+        downloadBlob(`${base}.${horizon ? 'horizon' : 'aligned'}.fa`, lines.join(''), 'text/plain');
+        return;
+      }
+      try {
+        const msg = await callWorker({ type: 'export_fasta', distinguishHorizon: Boolean(horizon) });
+        downloadBlob(`${base}.${horizon ? 'horizon' : 'aligned'}.fa`, msg.text, 'text/plain');
+      } catch (err) {
+        alert('Failed exporting FASTA: ' + (err?.message || err));
+      }
     };
     window.exportHnexArchiveFile = async () => {
       if (!alignPayload) return;
-      const msg = await callWorker({ type: 'export_hnex' });
-      const base = currentDatasetLabel.replace(/\.[^.]+$/, '');
-      downloadBlob(`${base}.squint.hnex`, msg.text, 'text/plain');
+      if (!workerArchiveLoaded) {
+        alert('Imported JSON ledgers do not include a live WASM archive cache. Re-run alignment or load a .hnex file to export .hnex.');
+        return;
+      }
+      try {
+        const msg = await callWorker({ type: 'export_hnex' });
+        const base = currentDatasetLabel.replace(/\.[^.]+$/, '');
+        downloadBlob(`${base}.squint.hnex`, msg.text, 'text/plain');
+      } catch (err) {
+        alert('Failed exporting .hnex archive: ' + (err?.message || err));
+      }
     };
     window.exportNewickFile = () => {
       if (!alignPayload) return;

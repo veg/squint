@@ -2929,113 +2929,128 @@ fn run_hybrid_fb_corridor_opts(
                 let sc_n3_b = if has_n3 { pow2_scale(ring_exp[n3_slot][b] - e_ref) } else { 0.0 };
                 let sc_n3_r = if has_n3 && b + 1 < n_blks { pow2_scale(ring_exp[n3_slot][b + 1] - e_ref) } else { 0.0 };
 
-                let get_n1 = |j: usize, st: usize, r: &[Vec<f64>; 4]| -> f64 {
-                    if !has_n1 || j < n1_lo || j > n1_hi { return 0.0; }
-                    let sc = if (j >> BLK_SHIFT) == b { sc_n1_b } else { sc_n1_r };
-                    r[n1_slot][j * H_NB + st] * sc
-                };
-                let get_n3 = |j: usize, st: usize, r: &[Vec<f64>; 4]| -> f64 {
-                    if !has_n3 || j < n3_lo || j > n3_hi { return 0.0; }
-                    let sc = if (j >> BLK_SHIFT) == b { sc_n3_b } else { sc_n3_r };
-                    r[n3_slot][j * H_NB + st] * sc
-                };
-                let get_cur = |j: usize, st: usize, r: &[Vec<f64>; 4]| -> f64 {
-                    if j < c_lo || j > c_hi { return 0.0; }
-                    let sc = if (j >> BLK_SHIFT) == b { 1.0 } else { sc_c_r };
-                    r[cur_slot][j * H_NB + st] * sc
-                };
-
                 let fwd_b_exp = fwd_full_exp[row_blk_off[i] + (b - b_start)];
                 let row_cell_base = corridor.row_offset[i];
+                let post_de = if fwd_b_exp != ZERO_EXP && eof_e != ZERO_EXP {
+                    fwd_b_exp + e_ref - eof_e
+                } else {
+                    i32::MIN
+                };
+                let post_active = post_de >= -60;
+                let post_scale = if post_active {
+                    pow2_scale(post_de) / eof_m
+                } else {
+                    0.0
+                };
 
-                for j in (jb_lo..=jb_hi).rev() {
-                    let end_w = if j == ly {
-                        (if i == lx { p.coterm_eof } else { p.early_eof }) * sc_eof
-                    } else {
-                        let j1 = j + 1;
-                        let sc_p = if (j1 >> BLK_SHIFT) == b { sc_pb_b } else { sc_pb_r };
-                        (if i == lx { p.coterm_post } else { p.early_post }) * post_bwd_m[j1] * sc_p
+                let eval_bwd_scalar_range = |r_lo: usize,
+                                                 r_hi_incl: usize,
+                                                 ring: &mut [Vec<f64>; 4],
+                                                 post_fine_banded: &mut [f64],
+                                                 post_cod_banded: &mut [f64],
+                                                 post_bx: &mut [f64],
+                                                 post_by: &mut [f64]| {
+                    let get_n1 = |j: usize, st: usize, r: &[Vec<f64>; 4]| -> f64 {
+                        if !has_n1 || j < n1_lo || j > n1_hi { return 0.0; }
+                        let sc = if (j >> BLK_SHIFT) == b { sc_n1_b } else { sc_n1_r };
+                        r[n1_slot][j * H_NB + st] * sc
+                    };
+                    let get_n3 = |j: usize, st: usize, r: &[Vec<f64>; 4]| -> f64 {
+                        if !has_n3 || j < n3_lo || j > n3_hi { return 0.0; }
+                        let sc = if (j >> BLK_SHIFT) == b { sc_n3_b } else { sc_n3_r };
+                        r[n3_slot][j * H_NB + st] * sc
+                    };
+                    let get_cur = |j: usize, st: usize, r: &[Vec<f64>; 4]| -> f64 {
+                        if j < c_lo || j > c_hi { return 0.0; }
+                        let sc = if (j >> BLK_SHIFT) == b { 1.0 } else { sc_c_r };
+                        r[cur_slot][j * H_NB + st] * sc
                     };
 
-                    let e_h_next = if has_n1 && j >= en1_lo && j < en1_hi {
-                        saved_emit_hom[en1_off + (j - en1_lo)] as f64
-                    } else {
-                        0.0
-                    };
-                    let e_c_cur = if j >= ec_lo && j < ec_hi {
-                        saved_emit_coarse[ec_off + (j - ec_lo)] as f64
-                    } else {
-                        0.0
-                    };
-                    let e_cod_next = if has_n3 && j >= en3_lo && j < en3_hi {
-                        saved_emit_cod[en3_off + (j - en3_lo)] as f64
-                    } else {
-                        0.0
-                    };
+                    for j in (r_lo..=r_hi_incl).rev() {
+                        let end_w = if j == ly {
+                            (if i == lx { p.coterm_eof } else { p.early_eof }) * sc_eof
+                        } else {
+                            let j1 = j + 1;
+                            let sc_p = if (j1 >> BLK_SHIFT) == b { sc_pb_b } else { sc_pb_r };
+                            (if i == lx { p.coterm_post } else { p.early_post }) * post_bwd_m[j1] * sc_p
+                        };
 
-                    let b_m_n1 = if j < ly { get_n1(j + 1, H_M, ring) * e_h_next } else { 0.0 };
-                    let b_ix_n1 = get_n1(j, H_IX, ring);
-                    let b_bx_n1 = get_n1(j, H_BX, ring);
-                    let b_iy_c = if j < ly { get_cur(j + 1, H_IY, ring) } else { 0.0 };
-                    let b_by_c = if j < ly { get_cur(j + 1, H_BY, ring) * e_c_cur } else { 0.0 };
-                    let b_cm_n3 = if j + 3 <= ly { get_n3(j + 3, H_CM, ring) * e_cod_next } else { 0.0 };
-                    let b_cix_n3 = get_n3(j, H_CIX, ring);
-                    let b_ciy_c = if j + 3 <= ly { get_cur(j + 3, H_CIY, ring) } else { 0.0 };
+                        let e_h_next = if has_n1 && j >= en1_lo && j < en1_hi {
+                            saved_emit_hom[en1_off + (j - en1_lo)] as f64
+                        } else {
+                            0.0
+                        };
+                        let e_c_cur = if j >= ec_lo && j < ec_hi {
+                            saved_emit_coarse[ec_off + (j - ec_lo)] as f64
+                        } else {
+                            0.0
+                        };
+                        let e_cod_next = if has_n3 && j >= en3_lo && j < en3_hi {
+                            saved_emit_cod[en3_off + (j - en3_lo)] as f64
+                        } else {
+                            0.0
+                        };
 
-                    let (b_m, b_ix, b_iy, b_bx, b_by, b_cm, b_cix, b_ciy) = if i == lx {
-                        (
-                            end_w * (p.m_to_end + p.m_to_m + p.m_to_d + p.m_to_bx + p.m_to_cm)
-                                + b_iy_c * p.m_to_i,
-                            end_w * (p.indel_ext + p.indel_exit),
-                            end_w * p.indel_exit + b_iy_c * p.indel_ext,
-                            end_w * p.bx_ext + b_by_c * p.bx_to_by,
-                            end_w * (p.by_to_m + p.by_to_cm) + b_by_c * p.by_ext,
-                            end_w * (p.cm_to_end + p.cm_to_cm + p.cm_to_cd + p.cm_to_m + p.cm_to_bx)
-                                + b_ciy_c * p.cm_to_ci,
-                            end_w * (p.cod_indel_ext + p.cod_indel_exit),
-                            end_w * p.cod_indel_exit + b_ciy_c * p.cod_indel_ext,
-                        )
-                    } else {
-                        (
-                            end_w * p.m_to_end
-                                + b_m_n1 * p.m_to_m
-                                + b_ix_n1 * p.m_to_d
-                                + b_iy_c * p.m_to_i
-                                + b_bx_n1 * p.m_to_bx
-                                + b_cm_n3 * p.m_to_cm,
-                            b_m_n1 * p.indel_exit + b_ix_n1 * p.indel_ext,
-                            b_m_n1 * p.indel_exit + b_iy_c * p.indel_ext,
-                            b_bx_n1 * p.bx_ext + b_by_c * p.bx_to_by,
-                            b_m_n1 * p.by_to_m + b_by_c * p.by_ext + b_cm_n3 * p.by_to_cm,
-                            end_w * p.cm_to_end
-                                + b_cm_n3 * p.cm_to_cm
-                                + b_cix_n3 * p.cm_to_cd
-                                + b_ciy_c * p.cm_to_ci
-                                + b_m_n1 * p.cm_to_m
-                                + b_bx_n1 * p.cm_to_bx,
-                            b_cm_n3 * p.cod_indel_exit + b_cix_n3 * p.cod_indel_ext,
-                            b_cm_n3 * p.cod_indel_exit + b_ciy_c * p.cod_indel_ext,
-                        )
-                    };
+                        let b_m_n1 = if j < ly { get_n1(j + 1, H_M, ring) * e_h_next } else { 0.0 };
+                        let b_ix_n1 = get_n1(j, H_IX, ring);
+                        let b_bx_n1 = get_n1(j, H_BX, ring);
+                        let b_iy_c = if j < ly { get_cur(j + 1, H_IY, ring) } else { 0.0 };
+                        let b_by_c = if j < ly { get_cur(j + 1, H_BY, ring) * e_c_cur } else { 0.0 };
+                        let b_cm_n3 = if j + 3 <= ly { get_n3(j + 3, H_CM, ring) * e_cod_next } else { 0.0 };
+                        let b_cix_n3 = get_n3(j, H_CIX, ring);
+                        let b_ciy_c = if j + 3 <= ly { get_cur(j + 3, H_CIY, ring) } else { 0.0 };
 
-                    let base = j * H_NB;
-                    ring[cur_slot][base + H_M] = b_m;
-                    ring[cur_slot][base + H_IX] = b_ix;
-                    ring[cur_slot][base + H_IY] = b_iy;
-                    ring[cur_slot][base + H_BX] = b_bx;
-                    ring[cur_slot][base + H_BY] = b_by;
-                    ring[cur_slot][base + H_CM] = b_cm;
-                    ring[cur_slot][base + H_CIX] = b_cix;
-                    ring[cur_slot][base + H_CIY] = b_ciy;
+                        let (b_m, b_ix, b_iy, b_bx, b_by, b_cm, b_cix, b_ciy) = if i == lx {
+                            (
+                                end_w * (p.m_to_end + p.m_to_m + p.m_to_d + p.m_to_bx + p.m_to_cm)
+                                    + b_iy_c * p.m_to_i,
+                                end_w * (p.indel_ext + p.indel_exit),
+                                end_w * p.indel_exit + b_iy_c * p.indel_ext,
+                                end_w * p.bx_ext + b_by_c * p.bx_to_by,
+                                end_w * (p.by_to_m + p.by_to_cm) + b_by_c * p.by_ext,
+                                end_w * (p.cm_to_end + p.cm_to_cm + p.cm_to_cd + p.cm_to_m + p.cm_to_bx)
+                                    + b_ciy_c * p.cm_to_ci,
+                                end_w * (p.cod_indel_ext + p.cod_indel_exit),
+                                end_w * p.cod_indel_exit + b_ciy_c * p.cod_indel_ext,
+                            )
+                        } else {
+                            (
+                                end_w * p.m_to_end
+                                    + b_m_n1 * p.m_to_m
+                                    + b_ix_n1 * p.m_to_d
+                                    + b_iy_c * p.m_to_i
+                                    + b_bx_n1 * p.m_to_bx
+                                    + b_cm_n3 * p.m_to_cm,
+                                b_m_n1 * p.indel_exit + b_ix_n1 * p.indel_ext,
+                                b_m_n1 * p.indel_exit + b_iy_c * p.indel_ext,
+                                b_bx_n1 * p.bx_ext + b_by_c * p.bx_to_by,
+                                b_m_n1 * p.by_to_m + b_by_c * p.by_ext + b_cm_n3 * p.by_to_cm,
+                                end_w * p.cm_to_end
+                                    + b_cm_n3 * p.cm_to_cm
+                                    + b_cix_n3 * p.cm_to_cd
+                                    + b_ciy_c * p.cm_to_ci
+                                    + b_m_n1 * p.cm_to_m
+                                    + b_bx_n1 * p.cm_to_bx,
+                                b_cm_n3 * p.cod_indel_exit + b_cix_n3 * p.cod_indel_ext,
+                                b_cm_n3 * p.cod_indel_exit + b_ciy_c * p.cod_indel_ext,
+                            )
+                        };
 
-                    if fwd_b_exp != ZERO_EXP && eof_e != ZERO_EXP {
-                        let de = fwd_b_exp + e_ref - eof_e;
-                        if de >= -60 {
-                            let scale = pow2_scale(de) / eof_m;
+                        let base = j * H_NB;
+                        ring[cur_slot][base + H_M] = b_m;
+                        ring[cur_slot][base + H_IX] = b_ix;
+                        ring[cur_slot][base + H_IY] = b_iy;
+                        ring[cur_slot][base + H_BX] = b_bx;
+                        ring[cur_slot][base + H_BY] = b_by;
+                        ring[cur_slot][base + H_CM] = b_cm;
+                        ring[cur_slot][base + H_CIX] = b_cix;
+                        ring[cur_slot][base + H_CIY] = b_ciy;
+
+                        if post_active {
                             let fbase = (row_cell_base + (j - c_lo)) * H_NB;
 
                             if j >= 1 {
-                                let pm = (fwd_full[fbase + H_M] as f64) * b_m * scale;
+                                let pm = (fwd_full[fbase + H_M] as f64) * b_m * post_scale;
                                 if pm > 1e-12 {
                                     let r0 = i - 1;
                                     let c0 = j - 1;
@@ -3046,7 +3061,7 @@ fn run_hybrid_fb_corridor_opts(
                             }
 
                             if i >= 3 && j >= 3 {
-                                let pcm = (fwd_full[fbase + H_CM] as f64) * b_cm * scale;
+                                let pcm = (fwd_full[fbase + H_CM] as f64) * b_cm * post_scale;
                                 if pcm > 1e-12 {
                                     for k in 1..=3 {
                                         let rk = i - k;
@@ -3061,12 +3076,12 @@ fn run_hybrid_fb_corridor_opts(
                             }
 
                             if !skip_bubbles {
-                                let pbx = (fwd_full[fbase + H_BX] as f64) * b_bx * scale;
+                                let pbx = (fwd_full[fbase + H_BX] as f64) * b_bx * post_scale;
                                 if pbx > 1e-12 {
                                     post_bx[i - 1] += pbx;
                                 }
                                 if j >= 1 {
-                                    let pby = (fwd_full[fbase + H_BY] as f64) * b_by * scale;
+                                    let pby = (fwd_full[fbase + H_BY] as f64) * b_by * post_scale;
                                     if pby > 1e-12 {
                                         post_by[j - 1] += pby;
                                     }
@@ -3074,6 +3089,167 @@ fn run_hybrid_fb_corridor_opts(
                             }
                         }
                     }
+                };
+
+                let (j_fast_lo, j_fast_hi) = if i >= 3
+                    && has_n1
+                    && has_n3
+                    && ly >= 3
+                    && jb_hi >= jb_lo + 3
+                    && en1_lo < en1_hi
+                    && ec_lo < ec_hi
+                    && en3_lo < en3_hi
+                    && n1_hi >= 1
+                    && n3_hi >= 3
+                {
+                    let flo = jb_lo
+                        .max(3)
+                        .max(n1_lo)
+                        .max(n3_lo)
+                        .max(en1_lo)
+                        .max(ec_lo)
+                        .max(en3_lo);
+                    let fhi = (jb_hi - 3)
+                        .min(n1_hi - 1)
+                        .min(n3_hi - 3)
+                        .min(en1_hi - 1)
+                        .min(ec_hi - 1)
+                        .min(en3_hi - 1)
+                        .min(ly - 3);
+                    (flo, fhi)
+                } else {
+                    (1, 0)
+                };
+
+                if j_fast_lo <= j_fast_hi {
+                    // Reverse sweep: right boundary must run before interior, left boundary after.
+                    if j_fast_hi < jb_hi {
+                        eval_bwd_scalar_range(
+                            j_fast_hi + 1,
+                            jb_hi,
+                            ring,
+                            &mut post_fine_banded,
+                            &mut post_cod_banded,
+                            &mut post_bx,
+                            &mut post_by,
+                        );
+                    }
+
+                    let end_post_sc = p.early_post * sc_pb_b;
+                    let [r0, r1, r2, r3] = ring;
+                    let (r_cur, r_n1, r_n3): (&mut [f64], &[f64], &[f64]) = match cur_slot {
+                        0 => (r0, r1, r3),
+                        1 => (r1, r2, r0),
+                        2 => (r2, r3, r1),
+                        _ => (r3, r0, r2),
+                    };
+
+                    for j in (j_fast_lo..=j_fast_hi).rev() {
+                        let base = j * H_NB;
+                        let bp1 = base + H_NB;
+                        let bp3 = base + 3 * H_NB;
+
+                        let end_w = end_post_sc * post_bwd_m[j + 1];
+                        let e_h_next = saved_emit_hom[en1_off + (j - en1_lo)] as f64;
+                        let e_c_cur = saved_emit_coarse[ec_off + (j - ec_lo)] as f64;
+                        let e_cod_next = saved_emit_cod[en3_off + (j - en3_lo)] as f64;
+
+                        let b_m_n1 = (r_n1[bp1 + H_M] * sc_n1_b) * e_h_next;
+                        let b_ix_n1 = r_n1[base + H_IX] * sc_n1_b;
+                        let b_bx_n1 = r_n1[base + H_BX] * sc_n1_b;
+                        let b_iy_c = r_cur[bp1 + H_IY];
+                        let b_by_c = r_cur[bp1 + H_BY] * e_c_cur;
+                        let b_cm_n3 = (r_n3[bp3 + H_CM] * sc_n3_b) * e_cod_next;
+                        let b_cix_n3 = r_n3[base + H_CIX] * sc_n3_b;
+                        let b_ciy_c = r_cur[bp3 + H_CIY];
+
+                        let b_m = end_w * p.m_to_end
+                            + b_m_n1 * p.m_to_m
+                            + b_ix_n1 * p.m_to_d
+                            + b_iy_c * p.m_to_i
+                            + b_bx_n1 * p.m_to_bx
+                            + b_cm_n3 * p.m_to_cm;
+                        let b_ix = b_m_n1 * p.indel_exit + b_ix_n1 * p.indel_ext;
+                        let b_iy = b_m_n1 * p.indel_exit + b_iy_c * p.indel_ext;
+                        let b_bx = b_bx_n1 * p.bx_ext + b_by_c * p.bx_to_by;
+                        let b_by = b_m_n1 * p.by_to_m + b_by_c * p.by_ext + b_cm_n3 * p.by_to_cm;
+                        let b_cm = end_w * p.cm_to_end
+                            + b_cm_n3 * p.cm_to_cm
+                            + b_cix_n3 * p.cm_to_cd
+                            + b_ciy_c * p.cm_to_ci
+                            + b_m_n1 * p.cm_to_m
+                            + b_bx_n1 * p.cm_to_bx;
+                        let b_cix = b_cm_n3 * p.cod_indel_exit + b_cix_n3 * p.cod_indel_ext;
+                        let b_ciy = b_cm_n3 * p.cod_indel_exit + b_ciy_c * p.cod_indel_ext;
+
+                        r_cur[base + H_M] = b_m;
+                        r_cur[base + H_IX] = b_ix;
+                        r_cur[base + H_IY] = b_iy;
+                        r_cur[base + H_BX] = b_bx;
+                        r_cur[base + H_BY] = b_by;
+                        r_cur[base + H_CM] = b_cm;
+                        r_cur[base + H_CIX] = b_cix;
+                        r_cur[base + H_CIY] = b_ciy;
+
+                        if post_active {
+                            let fbase = (row_cell_base + (j - c_lo)) * H_NB;
+
+                            let pm = (fwd_full[fbase + H_M] as f64) * b_m * post_scale;
+                            if pm > 1e-12 {
+                                let r0_idx = i - 1;
+                                let c0_idx = j - 1;
+                                if c0_idx >= corridor.emit_lo[r0_idx] && c0_idx < corridor.emit_hi[r0_idx] {
+                                    post_fine_banded[corridor.emit_idx(r0_idx, c0_idx)] += pm;
+                                }
+                            }
+
+                            let pcm = (fwd_full[fbase + H_CM] as f64) * b_cm * post_scale;
+                            if pcm > 1e-12 {
+                                for k in 1..=3 {
+                                    let rk = i - k;
+                                    let ck = j - k;
+                                    if ck >= corridor.emit_lo[rk] && ck < corridor.emit_hi[rk] {
+                                        let eidx = corridor.emit_idx(rk, ck);
+                                        post_fine_banded[eidx] += pcm;
+                                        post_cod_banded[eidx] += pcm;
+                                    }
+                                }
+                            }
+
+                            if !skip_bubbles {
+                                let pbx = (fwd_full[fbase + H_BX] as f64) * b_bx * post_scale;
+                                if pbx > 1e-12 {
+                                    post_bx[i - 1] += pbx;
+                                }
+                                let pby = (fwd_full[fbase + H_BY] as f64) * b_by * post_scale;
+                                if pby > 1e-12 {
+                                    post_by[j - 1] += pby;
+                                }
+                            }
+                        }
+                    }
+
+                    if jb_lo < j_fast_lo {
+                        eval_bwd_scalar_range(
+                            jb_lo,
+                            j_fast_lo - 1,
+                            ring,
+                            &mut post_fine_banded,
+                            &mut post_cod_banded,
+                            &mut post_bx,
+                            &mut post_by,
+                        );
+                    }
+                } else {
+                    eval_bwd_scalar_range(
+                        jb_lo,
+                        jb_hi,
+                        ring,
+                        &mut post_fine_banded,
+                        &mut post_cod_banded,
+                        &mut post_bx,
+                        &mut post_by,
+                    );
                 }
 
                 let new_e = normalize_block_f64(

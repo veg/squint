@@ -123,7 +123,10 @@ pub enum RescueTier {
     RescuedGuideOnly,
     RescuedRejectedSelfMismatch,
     ParalogAmbiguous,
+    CladeAbsentRejected,
     ContamRejected,
+    PhyloRejected,
+    LowExpressionRejected,
     InternalStopRejected,
     Hit,
 }
@@ -135,7 +138,10 @@ impl RescueTier {
             Self::RescuedGuideOnly => "rescued_guide_only",
             Self::RescuedRejectedSelfMismatch => "rescued_rejected_self_mismatch",
             Self::ParalogAmbiguous => "paralog_ambiguous",
+            Self::CladeAbsentRejected => "clade_absent_rejected",
             Self::ContamRejected => "contam_rejected",
+            Self::PhyloRejected => "phylo_rejected",
+            Self::LowExpressionRejected => "low_expression_rejected",
             Self::InternalStopRejected => "internal_stop_rejected",
             Self::Hit => "hit",
         }
@@ -250,6 +256,8 @@ pub struct SearchOptions {
     pub flank_bp: usize,
     pub mito_tga_trp: bool,
     pub batch_size: usize,
+    pub clade_presence_min: usize,
+    pub relative_ka_frac: f64,
 }
 
 impl Default for SearchOptions {
@@ -267,6 +275,8 @@ impl Default for SearchOptions {
             flank_bp: 180,
             mito_tga_trp: false,
             batch_size: 2048,
+            clade_presence_min: 0,
+            relative_ka_frac: 0.0,
         }
     }
 }
@@ -306,6 +316,17 @@ pub struct ContamCheckInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhyloPlaceInfo {
+    pub compared_orders: usize,
+    pub best_in_order_species: Option<String>,
+    pub best_in_order_dist: Option<f64>,
+    pub best_foreign_species: Option<String>,
+    pub best_foreign_order: Option<String>,
+    pub best_foreign_dist: Option<f64>,
+    pub placed_foreign: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHitRecord {
     pub query_id: String,
     pub query_len_nt: usize,
@@ -326,6 +347,8 @@ pub struct SearchHitRecord {
     pub frameshifts: Vec<FrameshiftEvent>,
     pub self_anchor: SelfAnchorInfo,
     pub contam_check: ContamCheckInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phylo_check: Option<PhyloPlaceInfo>,
     pub tier: RescueTier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch_action: Option<String>,
@@ -703,6 +726,7 @@ fn extract_3frame_biophys_minimizers_nt(
     let mut f_run = [0usize; 3];
     let mut trip: usize = 0;
     let mut nt_run = 0usize;
+    let mut f = 0usize;
 
     if aa_w <= 16 {
         let mut ring = [[(0u64, 0u32); 16]; 3];
@@ -716,7 +740,14 @@ fn extract_3frame_biophys_minimizers_nt(
                 nt_run += 1;
                 if nt_run >= 3 {
                     let cod_start = idx - 2;
-                    let f = cod_start % 3;
+                    if nt_run == 3 {
+                        f = cod_start % 3;
+                    } else {
+                        f += 1;
+                        if f == 3 {
+                            f = 0;
+                        }
+                    }
                     let cls = lut64[trip];
                     if cls < 8 {
                         f_key[f] = ((f_key[f] << 3) | (cls as u64)) & mask;
@@ -725,13 +756,19 @@ fn extract_3frame_biophys_minimizers_nt(
                             let kmer_nt_start = (cod_start + 3 - 3 * aa_k) as u32;
                             let h = splitmix64(f_key[f] ^ 0x55aa_55aa_55aa_55aa);
                             ring[f][rpos[f]] = (h, kmer_nt_start);
-                            rpos[f] = (rpos[f] + 1) % aa_w;
+                            let next_rp = rpos[f] + 1;
+                            rpos[f] = if next_rp == aa_w { 0 } else { next_rp };
                             rcnt[f] += 1;
                             if rcnt[f] >= aa_w {
                                 let base = rpos[f];
                                 let mut best = ring[f][base];
-                                for off in 1..aa_w {
-                                    let cand = ring[f][(base + off) % aa_w];
+                                let mut idx_r = base;
+                                for _ in 1..aa_w {
+                                    idx_r += 1;
+                                    if idx_r == aa_w {
+                                        idx_r = 0;
+                                    }
+                                    let cand = ring[f][idx_r];
                                     if cand.0 <= best.0 {
                                         best = cand;
                                     }
@@ -781,7 +818,14 @@ fn extract_3frame_biophys_minimizers_nt(
             nt_run += 1;
             if nt_run >= 3 {
                 let cod_start = idx - 2;
-                let f = cod_start % 3;
+                if nt_run == 3 {
+                    f = cod_start % 3;
+                } else {
+                    f += 1;
+                    if f == 3 {
+                        f = 0;
+                    }
+                }
                 let cls = lut64[trip];
                 if cls < 8 {
                     f_key[f] = ((f_key[f] << 3) | (cls as u64)) & mask;
@@ -1888,6 +1932,56 @@ fn chain_target_hits(
     })
 }
 
+struct Stage1Scratch {
+    q_mins_nt: Vec<(u64, u32, u8)>,
+    q_mins_aa: Vec<(u64, u32)>,
+    flat_hits: Vec<(u64, u32, u32)>,
+    hlist: Vec<(u32, u32, u16)>,
+}
+
+impl Stage1Scratch {
+    fn new() -> Self {
+        Self {
+            q_mins_nt: Vec::with_capacity(512),
+            q_mins_aa: Vec::with_capacity(512),
+            flat_hits: Vec::with_capacity(1024),
+            hlist: Vec::with_capacity(128),
+        }
+    }
+
+    fn reset(&mut self) {
+        if self.q_mins_nt.capacity() > 65_536 {
+            self.q_mins_nt.clear();
+            self.q_mins_nt.shrink_to(8192);
+        } else {
+            self.q_mins_nt.clear();
+        }
+        if self.q_mins_aa.capacity() > 65_536 {
+            self.q_mins_aa.clear();
+            self.q_mins_aa.shrink_to(8192);
+        } else {
+            self.q_mins_aa.clear();
+        }
+        if self.flat_hits.capacity() > 65_536 {
+            self.flat_hits.clear();
+            self.flat_hits.shrink_to(8192);
+        } else {
+            self.flat_hits.clear();
+        }
+        if self.hlist.capacity() > 65_536 {
+            self.hlist.clear();
+            self.hlist.shrink_to(8192);
+        } else {
+            self.hlist.clear();
+        }
+    }
+}
+
+thread_local! {
+    static STAGE1_SCRATCH: std::cell::RefCell<Stage1Scratch> =
+        std::cell::RefCell::new(Stage1Scratch::new());
+}
+
 fn find_stage1_candidates(
     index: &SquintIndex,
     query_bytes: &[u8],
@@ -1912,227 +2006,245 @@ fn find_stage1_candidates(
 
     let mut chains_by_ts: HashMap<(u32, char), CandidateChain> = HashMap::new();
 
-    if use_nt {
-        let mut q_mins = Vec::new();
-        extract_nt_minimizers(query_bytes, index.opts.k, index.opts.w, &mut q_mins);
-        let k = index.opts.k;
-        let span = k as u16;
-        // Zero-HashMap flat hit buffer `(ts_key, t_pos, q_oriented_pos)`
-        let mut flat_hits: Vec<(u64, u32, u32)> = Vec::with_capacity(q_mins.len() * 2);
-        for (h, q_fwd_pos, q_par) in q_mins {
-            for &packed in index.nt_table.lookup(h) {
-                let t_idx = (packed >> 32) as u32;
-                let t_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
-                let t_par = (packed & 1) as u8;
-                if t_par == q_par {
-                    if allow_plus {
-                        flat_hits.push((((t_idx as u64) << 1), t_pos, q_fwd_pos));
-                    }
-                } else if allow_minus {
-                    let q_end_fwd = (q_fwd_pos as usize) + k;
-                    if q_end_fwd <= q_len {
-                        let q_rc_pos = (q_len - q_end_fwd) as u32;
-                        flat_hits.push((((t_idx as u64) << 1) | 1, t_pos, q_rc_pos));
-                    }
-                }
-            }
-        }
-        flat_hits.sort_unstable_by_key(|&(ts, tp, qp)| (ts, tp, qp));
-        let mut hlist: Vec<(u32, u32, u16)> = Vec::new();
-        let mut i = 0usize;
-        while i < flat_hits.len() {
-            let ts = flat_hits[i].0;
-            let mut j = i + 1;
-            while j < flat_hits.len() && flat_hits[j].0 == ts {
-                j += 1;
-            }
-            let t_idx = (ts >> 1) as u32;
-            let strand = if (ts & 1) == 0 { '+' } else { '-' };
-            let t_len = index.targets[t_idx as usize].seq_bytes.len();
-            let short_pair = q_len < 120 || t_len < 120;
-            let min_nt_score = if short_pair {
-                (k as f64) * 1.0
-            } else {
-                (k as f64) * 1.75
-            };
-            if (j - i) >= 2 || t_len < 90 {
-                hlist.clear();
-                hlist.extend(flat_hits[i..j].iter().map(|&(_, tp, qp)| (tp, qp, span)));
-                if let Some(ch) = chain_target_hits(
-                    t_idx,
-                    strand,
-                    &mut hlist,
-                    1500,
-                    900,
-                    min_nt_score,
-                    is_coding,
-                    false,
-                ) {
-                    let drift_ok = if !short_pair && ch.anchors.len() == 2 {
-                        let dt = ch.anchors[1].0.abs_diff(ch.anchors[0].0);
-                        let dq = ch.anchors[1].1.abs_diff(ch.anchors[0].1);
-                        dt.abs_diff(dq) <= 90 && dt.max(dq) <= 900
-                    } else {
-                        true
-                    };
-                    if drift_ok {
-                        chains_by_ts.insert((t_idx, strand), ch);
-                    }
-                }
-            }
-            i = j;
-        }
-    }
+    STAGE1_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.reset();
+        let Stage1Scratch {
+            ref mut q_mins_nt,
+            ref mut q_mins_aa,
+            ref mut flat_hits,
+            ref mut hlist,
+        } = *sc;
 
-    let (distinct_nt_genes, best_nt_score): (usize, f64) = {
-        let mut gset: HashSet<&str> = HashSet::new();
-        let mut bscore = 0.0f64;
-        for ch in chains_by_ts.values() {
-            gset.insert(index.targets[ch.target_idx as usize].logical_gene_id.as_str());
-            if ch.score > bscore {
-                bscore = ch.score;
-            }
-        }
-        (gset.len(), bscore)
-    };
-
-    // Cascade `aa6` under `Auto` when `nt` found 0 candidates or only a marginal < 45-bp chain;
-    // under explicit `Both`, run `aa6` unless `nt` already found a >= 90-bp chain with >= 2 competing genes.
-    let run_aa_now = use_aa
-        && match seed_mode {
-            SeedMode::Aa6 => true,
-            SeedMode::Both => {
-                distinct_nt_genes == 0
-                    || best_nt_score < 90.0
-                    || distinct_nt_genes < need_distinct_genes.min(2)
-            }
-            SeedMode::Auto => distinct_nt_genes == 0 || best_nt_score < 45.0,
-            SeedMode::Nt => false,
-        };
-
-    if run_aa_now {
-        let mut flat_hits: Vec<(u64, u32, u32)> = Vec::new();
-        let span: u16;
-        if is_protein {
-            let aa_vec: Vec<u8> = query_bytes
-                .iter()
-                .map(|&b| {
-                    byte_to_aa_mask(b)
-                        .filter(|m| m.count_ones() == 1)
-                        .map(|m| m.trailing_zeros() as u8)
-                        .unwrap_or(255)
-                })
-                .collect();
-            let mut q_mins = Vec::new();
-            extract_biophys_minimizers_from_aa(&aa_vec, index.opts.aa_k, index.opts.aa_w, &mut q_mins);
-            span = index.opts.aa_k as u16;
-            for (h, q_pos) in q_mins {
-                for &packed in index.aa_table.lookup(h) {
+        if use_nt {
+            extract_nt_minimizers(query_bytes, index.opts.k, index.opts.w, q_mins_nt);
+            let k = index.opts.k;
+            let span = k as u16;
+            for &(h, q_fwd_pos, q_par) in q_mins_nt.iter() {
+                for &packed in index.nt_table.lookup(h) {
                     let t_idx = (packed >> 32) as u32;
                     let t_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
-                    flat_hits.push((((t_idx as u64) << 3), t_pos, q_pos));
-                }
-            }
-        } else {
-            span = (3 * index.opts.aa_k) as u16;
-            if allow_plus {
-                let mut q_mins = Vec::new();
-                extract_3frame_biophys_minimizers_nt(
-                    query_bytes,
-                    &index.biophys_lut64,
-                    index.opts.aa_k,
-                    index.opts.aa_w,
-                    &mut q_mins,
-                );
-                for (h, q_nt_pos) in q_mins {
-                    let qf = (q_nt_pos % 3) as u64;
-                    for &packed in index.aa_table.lookup(h) {
-                        let t_idx = (packed >> 32) as u32;
-                        let t_nt_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
-                        flat_hits.push((((t_idx as u64) << 3) | qf, t_nt_pos, q_nt_pos));
+                    let t_par = (packed & 1) as u8;
+                    if t_par == q_par {
+                        if allow_plus {
+                            flat_hits.push((((t_idx as u64) << 1), t_pos, q_fwd_pos));
+                        }
+                    } else if allow_minus {
+                        let q_end_fwd = (q_fwd_pos as usize) + k;
+                        if q_end_fwd <= q_len {
+                            let q_rc_pos = (q_len - q_end_fwd) as u32;
+                            flat_hits.push((((t_idx as u64) << 1) | 1, t_pos, q_rc_pos));
+                        }
                     }
                 }
             }
-            if allow_minus {
-                let rc = rc_opt.get_or_insert_with(|| reverse_complement_nt(query_bytes));
-                let mut q_mins = Vec::new();
-                extract_3frame_biophys_minimizers_nt(
-                    rc,
-                    &index.biophys_lut64,
-                    index.opts.aa_k,
-                    index.opts.aa_w,
-                    &mut q_mins,
-                );
-                for (h, q_nt_pos) in q_mins {
-                    let qf = (q_nt_pos % 3) as u64;
-                    for &packed in index.aa_table.lookup(h) {
-                        let t_idx = (packed >> 32) as u32;
-                        let t_nt_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
-                        flat_hits.push((((t_idx as u64) << 3) | 4 | qf, t_nt_pos, q_nt_pos));
+            flat_hits.sort_unstable_by_key(|&(ts, tp, qp)| (ts, tp, qp));
+            let mut i = 0usize;
+            while i < flat_hits.len() {
+                let ts = flat_hits[i].0;
+                let mut j = i + 1;
+                while j < flat_hits.len() && flat_hits[j].0 == ts {
+                    j += 1;
+                }
+                let t_idx = (ts >> 1) as u32;
+                let strand = if (ts & 1) == 0 { '+' } else { '-' };
+                let t_len = index.targets[t_idx as usize].seq_bytes.len();
+                let short_pair = q_len < 120 || t_len < 120;
+                let min_nt_score = if short_pair {
+                    (k as f64) * 1.0
+                } else {
+                    (k as f64) * 1.75
+                };
+                if (j - i) >= 2 || t_len < 90 {
+                    hlist.clear();
+                    hlist.extend(flat_hits[i..j].iter().map(|&(_, tp, qp)| (tp, qp, span)));
+                    if let Some(ch) = chain_target_hits(
+                        t_idx,
+                        strand,
+                        hlist,
+                        1500,
+                        900,
+                        min_nt_score,
+                        is_coding,
+                        false,
+                    ) {
+                        let drift_ok = if !short_pair && ch.anchors.len() == 2 {
+                            let dt = ch.anchors[1].0.abs_diff(ch.anchors[0].0);
+                            let dq = ch.anchors[1].1.abs_diff(ch.anchors[0].1);
+                            dt.abs_diff(dq) <= 90 && dt.max(dq) <= 900
+                        } else {
+                            true
+                        };
+                        if drift_ok {
+                            chains_by_ts.insert((t_idx, strand), ch);
+                        }
                     }
                 }
+                i = j;
             }
         }
 
-        flat_hits.sort_unstable_by_key(|&(ts, tp, qp)| (ts, tp, qp));
-        let (max_gap, max_drift) = if is_protein {
-            (500, 300)
-        } else {
-            (1500, 540)
-        };
-        let mut hlist: Vec<(u32, u32, u16)> = Vec::new();
-        let mut i = 0usize;
-        while i < flat_hits.len() {
-            let ts = flat_hits[i].0;
-            let mut j = i + 1;
-            while j < flat_hits.len() && flat_hits[j].0 == ts {
-                j += 1;
+        let (distinct_nt_genes, best_nt_score, best_nt_target_len): (usize, f64, usize) = {
+            let mut gset: HashSet<&str> = HashSet::new();
+            let mut bscore = 0.0f64;
+            let mut btlen = 0usize;
+            for ch in chains_by_ts.values() {
+                let tgt = &index.targets[ch.target_idx as usize];
+                gset.insert(tgt.logical_gene_id.as_str());
+                if ch.score > bscore {
+                    bscore = ch.score;
+                    btlen = tgt.seq_bytes.len();
+                }
             }
-            let t_idx = (ts >> 3) as u32;
-            let strand = if (ts & 4) == 0 { '+' } else { '-' };
-            let t_len = index.targets[t_idx as usize].seq_bytes.len();
-            let min_hits = if !is_protein && t_len >= 150 && q_len >= 150 {
-                3
-            } else if t_len >= 120 {
-                2
-            } else {
-                1
+            (gset.len(), bscore, btlen)
+        };
+
+        // Cascade `aa6` under `Auto` when `nt` found 0 candidates or only a marginal < 45-bp chain;
+        // under explicit `Both`, skip `aa6` if `nt` already found >= 2 competing genes with >= 90-bp chain
+        // OR >= 1 strong near-full-coverage `nt` chain (`>= 180` and `>= 0.45 * min(q_len, target_len)`).
+        let run_aa_now = use_aa
+            && match seed_mode {
+                SeedMode::Aa6 => true,
+                SeedMode::Both => {
+                    let strong_single_nt = distinct_nt_genes >= 1
+                        && best_nt_score >= 180.0
+                        && best_nt_score >= 0.45 * (q_len.min(best_nt_target_len) as f64);
+                    let multi_nt =
+                        distinct_nt_genes >= need_distinct_genes.min(2) && best_nt_score >= 90.0;
+                    !(strong_single_nt || multi_nt)
+                }
+                SeedMode::Auto => distinct_nt_genes == 0 || best_nt_score < 45.0,
+                SeedMode::Nt => false,
             };
-            let min_aa_score = if is_protein {
-                (index.opts.aa_k as f64) * 1.6
-            } else if t_len >= 150 && q_len >= 150 {
-                (3 * index.opts.aa_k) as f64 * 2.15
+
+        if run_aa_now {
+            flat_hits.clear();
+            let span: u16;
+            if is_protein {
+                let aa_vec: Vec<u8> = query_bytes
+                    .iter()
+                    .map(|&b| {
+                        byte_to_aa_mask(b)
+                            .filter(|m| m.count_ones() == 1)
+                            .map(|m| m.trailing_zeros() as u8)
+                            .unwrap_or(255)
+                    })
+                    .collect();
+                q_mins_aa.clear();
+                extract_biophys_minimizers_from_aa(
+                    &aa_vec,
+                    index.opts.aa_k,
+                    index.opts.aa_w,
+                    q_mins_aa,
+                );
+                span = index.opts.aa_k as u16;
+                for &(h, q_pos) in q_mins_aa.iter() {
+                    for &packed in index.aa_table.lookup(h) {
+                        let t_idx = (packed >> 32) as u32;
+                        let t_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
+                        flat_hits.push((((t_idx as u64) << 3), t_pos, q_pos));
+                    }
+                }
             } else {
-                (3 * index.opts.aa_k) as f64 * 1.65
-            };
-            if (j - i) >= min_hits {
-                hlist.clear();
-                hlist.extend(flat_hits[i..j].iter().map(|&(_, tp, qp)| (tp, qp, span)));
-                if let Some(ch) = chain_target_hits(
-                    t_idx,
-                    strand,
-                    &mut hlist,
-                    max_gap,
-                    max_drift,
-                    min_aa_score,
-                    is_coding,
-                    true,
-                ) {
-                    if ch.anchors.len() >= min_hits {
-                        chains_by_ts
-                            .entry((t_idx, strand))
-                            .and_modify(|existing| {
-                                if ch.score > existing.score {
-                                    *existing = ch.clone();
-                                }
-                            })
-                            .or_insert(ch);
+                span = (3 * index.opts.aa_k) as u16;
+                if allow_plus {
+                    q_mins_aa.clear();
+                    extract_3frame_biophys_minimizers_nt(
+                        query_bytes,
+                        &index.biophys_lut64,
+                        index.opts.aa_k,
+                        index.opts.aa_w,
+                        q_mins_aa,
+                    );
+                    for &(h, q_nt_pos) in q_mins_aa.iter() {
+                        let qf = (q_nt_pos % 3) as u64;
+                        for &packed in index.aa_table.lookup(h) {
+                            let t_idx = (packed >> 32) as u32;
+                            let t_nt_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
+                            flat_hits.push((((t_idx as u64) << 3) | qf, t_nt_pos, q_nt_pos));
+                        }
+                    }
+                }
+                if allow_minus {
+                    let rc = rc_opt.get_or_insert_with(|| reverse_complement_nt(query_bytes));
+                    q_mins_aa.clear();
+                    extract_3frame_biophys_minimizers_nt(
+                        rc,
+                        &index.biophys_lut64,
+                        index.opts.aa_k,
+                        index.opts.aa_w,
+                        q_mins_aa,
+                    );
+                    for &(h, q_nt_pos) in q_mins_aa.iter() {
+                        let qf = (q_nt_pos % 3) as u64;
+                        for &packed in index.aa_table.lookup(h) {
+                            let t_idx = (packed >> 32) as u32;
+                            let t_nt_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
+                            flat_hits.push((((t_idx as u64) << 3) | 4 | qf, t_nt_pos, q_nt_pos));
+                        }
                     }
                 }
             }
-            i = j;
+
+            flat_hits.sort_unstable_by_key(|&(ts, tp, qp)| (ts, tp, qp));
+            let (max_gap, max_drift) = if is_protein {
+                (500, 300)
+            } else {
+                (1500, 540)
+            };
+            let mut i = 0usize;
+            while i < flat_hits.len() {
+                let ts = flat_hits[i].0;
+                let mut j = i + 1;
+                while j < flat_hits.len() && flat_hits[j].0 == ts {
+                    j += 1;
+                }
+                let t_idx = (ts >> 3) as u32;
+                let strand = if (ts & 4) == 0 { '+' } else { '-' };
+                let t_len = index.targets[t_idx as usize].seq_bytes.len();
+                let min_hits = if !is_protein && t_len >= 150 && q_len >= 150 {
+                    3
+                } else if t_len >= 120 {
+                    2
+                } else {
+                    1
+                };
+                let min_aa_score = if is_protein {
+                    (index.opts.aa_k as f64) * 1.6
+                } else if t_len >= 150 && q_len >= 150 {
+                    (3 * index.opts.aa_k) as f64 * 2.15
+                } else {
+                    (3 * index.opts.aa_k) as f64 * 1.65
+                };
+                if (j - i) >= min_hits {
+                    hlist.clear();
+                    hlist.extend(flat_hits[i..j].iter().map(|&(_, tp, qp)| (tp, qp, span)));
+                    if let Some(ch) = chain_target_hits(
+                        t_idx,
+                        strand,
+                        hlist,
+                        max_gap,
+                        max_drift,
+                        min_aa_score,
+                        is_coding,
+                        true,
+                    ) {
+                        if ch.anchors.len() >= min_hits {
+                            chains_by_ts
+                                .entry((t_idx, strand))
+                                .and_modify(|existing| {
+                                    if ch.score > existing.score {
+                                        *existing = ch.clone();
+                                    }
+                                })
+                                .or_insert(ch);
+                        }
+                    }
+                }
+                i = j;
+            }
         }
-    }
+    });
 
     let mut all_chains: Vec<CandidateChain> = chains_by_ts.into_values().collect();
     all_chains.sort_by(|a, b| {
@@ -2724,12 +2836,207 @@ fn align_pair_for_posteriors(
     res
 }
 
+struct GaplessDiagStats {
+    compared: usize,
+    matches: usize,
+    n_filled: usize,
+    ov_len: usize,
+    first_k: usize,
+    last_k: usize,
+    max_win15_mm: u32,
+}
+
+fn gapless_diag_scan(
+    query_bytes: &[u8],
+    ref_bytes: &[u8],
+    allow_zero_diag_fallback: bool,
+) -> Option<GaplessDiagStats> {
+    let mut q_kmers: HashMap<u32, u32> = HashMap::with_capacity((query_bytes.len() / 2).max(16));
+    let stride = if query_bytes.len() <= 300 { 1usize } else { 3usize };
+    let mask30: u32 = (1u32 << 30) - 1;
+    let mut key = 0u32;
+    let mut run = 0usize;
+    for (idx, &b) in query_bytes.iter().enumerate() {
+        if let Some(v) = nt_2bit_unambig(b) {
+            key = ((key << 2) | (v as u32)) & mask30;
+            run += 1;
+            if run >= 15 {
+                let start = idx + 1 - 15;
+                if stride == 1 || start % stride == 0 {
+                    q_kmers
+                        .entry(key)
+                        .and_modify(|e| *e = u32::MAX)
+                        .or_insert(start as u32);
+                }
+            }
+        } else {
+            key = 0;
+            run = 0;
+        }
+    }
+
+    let mut diag_votes: HashMap<isize, u32> = HashMap::with_capacity(8);
+    if !q_kmers.is_empty() {
+        key = 0;
+        run = 0;
+        for (idx, &b) in ref_bytes.iter().enumerate() {
+            if let Some(v) = nt_2bit_unambig(b) {
+                key = ((key << 2) | (v as u32)) & mask30;
+                run += 1;
+                if run >= 15 {
+                    if let Some(&q_pos) = q_kmers.get(&key) {
+                        if q_pos != u32::MAX {
+                            let r_pos = idx + 1 - 15;
+                            let d = (r_pos as isize) - (q_pos as isize);
+                            *diag_votes.entry(d).or_insert(0) += 1;
+                        }
+                    }
+                }
+            } else {
+                key = 0;
+                run = 0;
+            }
+        }
+    }
+
+    let mut best_d = 0isize;
+    let mut best_votes = 0u32;
+    for (&d, &v) in &diag_votes {
+        if v > best_votes || (v == best_votes && d < best_d) {
+            best_votes = v;
+            best_d = d;
+        }
+    }
+    if best_votes < 2 {
+        if allow_zero_diag_fallback && query_bytes.len().abs_diff(ref_bytes.len()) <= 3 {
+            best_d = 0;
+        } else {
+            return None;
+        }
+    }
+
+    let q_lo = 0isize.max(-best_d) as usize;
+    let r_lo = best_d.max(0) as usize;
+    let ov_len = query_bytes
+        .len()
+        .saturating_sub(q_lo)
+        .min(ref_bytes.len().saturating_sub(r_lo));
+    if ov_len < 45 {
+        return None;
+    }
+
+    let mut compared = 0usize;
+    let mut matches = 0usize;
+    let mut first_k = usize::MAX;
+    let mut last_k = 0usize;
+    let mut mm_win: u16 = 0;
+    let mut max_win15_mm = 0u32;
+    for k in 0..ov_len {
+        let rb = ref_bytes[r_lo + k];
+        let qb = query_bytes[q_lo + k];
+        if matches!(rb, b'A' | b'C' | b'G' | b'T') && matches!(qb, b'A' | b'C' | b'G' | b'T') {
+            compared += 1;
+            if rb == qb {
+                matches += 1;
+            }
+            mm_win = ((mm_win << 1) | u16::from(rb != qb)) & 0x7FFF;
+            let mm_cnt = mm_win.count_ones();
+            if mm_cnt > max_win15_mm {
+                max_win15_mm = mm_cnt;
+            }
+            if k < first_k {
+                first_k = k;
+            }
+            last_k = k + 1;
+        }
+    }
+    if first_k >= last_k {
+        return None;
+    }
+
+    let n_filled = ref_bytes[r_lo + first_k..r_lo + last_k]
+        .iter()
+        .filter(|&&b| b == b'N')
+        .count();
+
+    Some(GaplessDiagStats {
+        compared,
+        matches,
+        n_filled,
+        ov_len,
+        first_k,
+        last_k,
+        max_win15_mm,
+    })
+}
+
+/// Fast exact 15-mer diagonal pre-check for clean gapless (or exact N-gap bridged) self-anchors.
+/// Falls back to `None` (full SQUINT DNA DP) whenever identity is below 98.5%, indels/frameshifts
+/// appear, or flanking coverage is incomplete.
+fn try_verify_self_anchor_gapless(orf_bytes: &[u8], self_bytes: &[u8]) -> Option<SelfAnchorInfo> {
+    let st = gapless_diag_scan(orf_bytes, self_bytes, false)?;
+    if (st.compared + st.n_filled) * 100 < st.ov_len * 95 {
+        return None;
+    }
+    if st.first_k > 9 || st.ov_len.saturating_sub(st.last_k) > 9 {
+        return None;
+    }
+    if st.max_win15_mm >= 4 {
+        return None;
+    }
+    let clean_high_id = (st.compared >= 45 && st.matches * 1000 >= st.compared * 985)
+        || (st.compared >= 24 && st.n_filled >= 60 && st.matches * 1000 >= st.compared * 990);
+    if !clean_high_id {
+        return None;
+    }
+
+    let identity = st.matches as f64 / st.compared as f64;
+    let p_mm = ((st.compared - st.matches) as f64 / st.compared as f64).min(0.70);
+    let est_t = if p_mm <= 0.0 {
+        0.002
+    } else {
+        (-0.75 * (1.0 - (4.0 / 3.0) * p_mm).ln()).clamp(0.002, 0.25)
+    };
+
+    Some(SelfAnchorInfo {
+        compared_nt: st.compared,
+        identity: Some(identity),
+        n_bases_filled: st.n_filled,
+        est_t_primary: Some(est_t),
+        frameshift_verdict: None,
+    })
+}
+
+fn guide_near_identical_to_contam(guide_bytes: &[u8], contam_bytes: &[u8]) -> bool {
+    if let Some(st) = gapless_diag_scan(guide_bytes, contam_bytes, false) {
+        st.compared >= 60 && st.matches * 50 >= st.compared * 49
+    } else {
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn gap_excluded_jc_distance(orf_bytes: &[u8], ref_bytes: &[u8]) -> Option<(usize, f64)> {
+    let st = gapless_diag_scan(orf_bytes, ref_bytes, true)?;
+    if st.compared < 60 {
+        return None;
+    }
+    let p_mm = ((st.compared - st.matches) as f64 / st.compared as f64).min(0.70);
+    let d_jc = if p_mm <= 0.0 {
+        0.0
+    } else {
+        (-0.75 * (1.0 - (4.0 / 3.0) * p_mm).ln()).max(0.0)
+    };
+    Some((st.compared, d_jc))
+}
+
 /// Evaluate self-anchor consistency against the target species' own genomic projection (`self_seq`).
-pub fn verify_self_anchor(
+/// Returns `(info, self_had_60_non_n, used_gapless_fastpath)`.
+fn verify_self_anchor_inner(
     orf_bytes: &[u8],
     self_bytes: &[u8],
     gc: &GeneticCode,
-) -> (SelfAnchorInfo, bool) {
+) -> (SelfAnchorInfo, bool, bool) {
     let self_non_n = self_bytes
         .iter()
         .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
@@ -2744,7 +3051,12 @@ pub fn verify_self_anchor(
                 frameshift_verdict: None,
             },
             false,
+            false,
         );
+    }
+
+    if let Some(fast_info) = try_verify_self_anchor_gapless(orf_bytes, self_bytes) {
+        return (fast_info, true, true);
     }
 
     // Align `self_seq` (x) vs `orf_seq` (y) in `SeqMode::Dna` with `build_ngap_aware_corridor`
@@ -2822,7 +3134,18 @@ pub fn verify_self_anchor(
             frameshift_verdict: None,
         },
         true,
+        false,
     )
+}
+
+/// Evaluate self-anchor consistency against the target species' own genomic projection (`self_seq`).
+pub fn verify_self_anchor(
+    orf_bytes: &[u8],
+    self_bytes: &[u8],
+    gc: &GeneticCode,
+) -> (SelfAnchorInfo, bool) {
+    let (info, had_60, _) = verify_self_anchor_inner(orf_bytes, self_bytes, gc);
+    (info, had_60)
 }
 
 /// Adjudicate whether a suspected genomic frameshift at `locus_nt_pos` in `self_seq` is an
@@ -3010,6 +3333,61 @@ pub fn splice_orf_into_defective_cds(
     splice_orf_into_defective_cds_opts(target_id, orig_raw, orf_raw, source_query_id, gc, true)
 }
 
+fn is_low_complexity_or_tandem_repeat(seq: &[u8]) -> bool {
+    let acgt: Vec<u8> = seq
+        .iter()
+        .copied()
+        .filter(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+        .collect();
+    if acgt.len() < 18 {
+        return false;
+    }
+    if acgt.len() >= 36 {
+        let mut pos = 0usize;
+        while pos + 36 <= acgt.len() {
+            let win = &acgt[pos..pos + 36];
+            let mut seen = [0u64; 64];
+            let mut uniq = 0usize;
+            let mut key = 0u32;
+            for (idx, &b) in win.iter().enumerate() {
+                let v = match b {
+                    b'A' => 0u32,
+                    b'C' => 1,
+                    b'G' => 2,
+                    _ => 3,
+                };
+                key = ((key << 2) | v) & 0xFFF;
+                if idx >= 5 {
+                    let word = (key >> 6) as usize;
+                    let bit = 1u64 << (key & 63);
+                    if (seen[word] & bit) == 0 {
+                        seen[word] |= bit;
+                        uniq += 1;
+                    }
+                }
+            }
+            if uniq < 22 {
+                return true;
+            }
+            pos += 3;
+        }
+    }
+    for period in [9usize, 18] {
+        if acgt.len() >= period * 3 {
+            let cmp_n = acgt.len() - period;
+            let eq_n = acgt[..cmp_n]
+                .iter()
+                .zip(&acgt[period..])
+                .filter(|(a, b)| a == b)
+                .count();
+            if eq_n * 2 >= cmp_n {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn splice_orf_into_defective_cds_opts(
     target_id: &str,
     orig_raw: &[u8],
@@ -3123,9 +3501,19 @@ fn splice_orf_into_defective_cds_opts(
         .map(|p| p + 1)
         .unwrap_or(orig.len());
 
-    // Strict full-ORF replacement check (Guardrail #6): never truncate terminal non-N genomic exons!
+    // Strict full-ORF replacement check (Guardrail #6): never truncate terminal non-N genomic exons,
+    // and when replacing a <50%-complete defective CDS with a shorter ORF, require a full CDS (ATG..STOP).
+    let orf_is_complete_cds = orf.len() >= 6
+        && orf.starts_with(b"ATG")
+        && is_unambiguous_stop_triplet_bytes(
+            orf[orf.len() - 3],
+            orf[orf.len() - 2],
+            orf[orf.len() - 1],
+            gc,
+        );
     if orf_non_n > orig_non_n
-        && (orf.len() >= orig.len() || orig_non_n.saturating_mul(2) < orig.len())
+        && (orf.len() >= orig.len()
+            || (orig_non_n.saturating_mul(2) < orig.len() && orf_is_complete_cds))
         && !anchors_nt.is_empty()
     {
         let first_anchored_x = anchors_nt.first().unwrap().0;
@@ -3267,25 +3655,8 @@ fn splice_orf_into_defective_cds_opts(
                     }
                 }
             }
-            // Terminal 5' N-run `[0..ne)` with right anchor `(ax_r, ay_r)`
+            // Terminal 5' N-run `[0..ne)` with right anchor `(ax_r, ay_r)` — coordinate- & length-preserving!
             (None, Some((ax_r, ay_r))) if ns == 0 && ay_r >= 9 => {
-                let take = (ay_r / 3) * 3;
-                if take > 0 && (take + patched.len() - ax_r).is_multiple_of(3) {
-                    let rep = &orf[ay_r - take..ay_r];
-                    if !rep.contains(&b'N') {
-                        let mut cand = Vec::with_capacity(take + patched.len() - ax_r);
-                        cand.extend_from_slice(rep);
-                        cand.extend_from_slice(&patched[ax_r..]);
-                        let (st, _) = count_internal_stops_nt(&cand, gc, true);
-                        if st <= orig_stops && count_non_n(&cand) > count_non_n(&patched) {
-                            patched = cand;
-                            any_spliced = true;
-                        }
-                    }
-                }
-            }
-            // Internal N-run `[ns..ne)` with right anchor only: coordinate- & length-preserving partial fill
-            (None, Some((ax_r, ay_r))) if allow_one_sided_internal && ns > 0 => {
                 let flank_r = ax_r - ne;
                 if ay_r > flank_r {
                     let orf_ne = ay_r - flank_r;
@@ -3299,11 +3670,100 @@ fn splice_orf_into_defective_cds_opts(
                         }
                     }
                     let flank_ok = cmp == 0 || eq * 20 >= cmp * 19;
+                    let avail_raw = (orf_ne / 3) * 3;
+                    if flank_ok && avail_raw >= 9 {
+                        if avail_raw <= ne {
+                            // Case A: partial 5' fill — preserve remaining leading Ns in `[0..ne - avail_raw)`
+                            let rep = &orf[orf_ne - avail_raw..orf_ne];
+                            if !rep.contains(&b'N') {
+                                let mut cand = patched.clone();
+                                let dst_start = ne - avail_raw;
+                                let mut filled = 0usize;
+                                for off in 0..avail_raw {
+                                    if cand[dst_start + off] == b'N' {
+                                        cand[dst_start + off] = rep[off];
+                                        filled += 1;
+                                    }
+                                }
+                                if filled >= 9
+                                    && cand.len().is_multiple_of(3)
+                                    && count_internal_stops_nt(&cand, gc, true).0 <= orig_stops
+                                    && count_non_n(&cand) > count_non_n(&patched)
+                                {
+                                    patched = cand;
+                                    any_spliced = true;
+                                }
+                            }
+                        } else {
+                            // Case B: authentic 5' extension beyond TOGA boundary preserving mod-3 frame
+                            let extra = ((avail_raw - ne) / 3) * 3;
+                            let eff_avail = ne + extra;
+                            if !orf[orf_ne - eff_avail..orf_ne].contains(&b'N') {
+                                let mut cand = Vec::with_capacity(extra + patched.len());
+                                if extra > 0 {
+                                    cand.extend_from_slice(&orf[orf_ne - eff_avail..orf_ne - ne]);
+                                }
+                                cand.extend_from_slice(&patched);
+                                let src_fill = &orf[orf_ne - ne..orf_ne];
+                                let mut filled = 0usize;
+                                for off in 0..ne {
+                                    if cand[extra + off] == b'N' {
+                                        cand[extra + off] = src_fill[off];
+                                        filled += 1;
+                                    }
+                                }
+                                if (extra > 0 || filled >= 9)
+                                    && cand.len() >= patched.len()
+                                    && cand.len().is_multiple_of(3)
+                                    && count_internal_stops_nt(&cand, gc, true).0 <= orig_stops
+                                    && count_non_n(&cand) > count_non_n(&patched)
+                                {
+                                    patched = cand;
+                                    any_spliced = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Internal N-run `[ns..ne)` with right anchor only: hardened coordinate- & repeat-guarded partial fill
+            (None, Some((ax_r, ay_r))) if allow_one_sided_internal && ns > 0 => {
+                let diag = ay_r as isize - ax_r as isize;
+                let has_competing_diag = anchors_nt.iter().any(|&(ox, oy)| {
+                    ox.abs_diff(ax_r) <= 300 && (oy as isize - ox as isize) != diag
+                });
+                let flank_r = ax_r - ne;
+                if !has_competing_diag && ay_r > flank_r {
+                    let orf_ne = ay_r - flank_r;
+                    let (mut cmp, mut eq) = (0usize, 0usize);
+                    let max_flank = (patched.len() - ne).min(orf.len() - orf_ne);
+                    let mut flank_end = ne;
+                    for off in 0..max_flank {
+                        let pb = patched[ne + off];
+                        if pb == b'N' {
+                            if cmp >= 36 {
+                                break;
+                            }
+                            continue;
+                        }
+                        cmp += 1;
+                        if pb == orf[orf_ne + off] {
+                            eq += 1;
+                        }
+                        flank_end = ne + off + 1;
+                        if off + 1 >= (ax_r - ne) && cmp >= 36 {
+                            break;
+                        }
+                    }
+                    let flank_ok = cmp >= 36 && eq * 50 >= cmp * 49;
                     let avail = orf_ne.saturating_sub(9).min(ne - ns);
                     let fill = (avail / 3) * 3;
                     if flank_ok && fill >= 9 {
                         let rep = &orf[orf_ne - fill..orf_ne];
-                        if !rep.contains(&b'N') {
+                        if !rep.contains(&b'N')
+                            && !is_low_complexity_or_tandem_repeat(&patched[ne..flank_end])
+                            && !is_low_complexity_or_tandem_repeat(rep)
+                        {
                             let mut cand = patched.clone();
                             let dst_start = ne - fill;
                             let mut filled = 0usize;
@@ -3322,25 +3782,8 @@ fn splice_orf_into_defective_cds_opts(
                     }
                 }
             }
-            // Terminal 3' N-run `[ns..orig.len())` with left anchor `(ax_l, ay_l)`
+            // Terminal 3' N-run `[ns..orig.len())` with left anchor `(ax_l, ay_l)` — coordinate- & length-preserving!
             (Some((ax_l, ay_l)), None) if ne == orig.len() && orf.len() > ay_l + 9 => {
-                let avail = ((orf.len() - ay_l) / 3) * 3;
-                if avail > 0 && (ax_l + avail).is_multiple_of(3) {
-                    let rep = &orf[ay_l..ay_l + avail];
-                    if !rep.contains(&b'N') {
-                        let mut cand = Vec::with_capacity(ax_l + avail);
-                        cand.extend_from_slice(&patched[..ax_l]);
-                        cand.extend_from_slice(rep);
-                        let (st, _) = count_internal_stops_nt(&cand, gc, true);
-                        if st <= orig_stops && count_non_n(&cand) > count_non_n(&patched) {
-                            patched = cand;
-                            any_spliced = true;
-                        }
-                    }
-                }
-            }
-            // Internal N-run `[ns..ne)` with left anchor only: coordinate- & length-preserving partial fill
-            (Some((ax_l, ay_l)), None) if allow_one_sided_internal && ne < orig.len() => {
                 let flank_l = ns - ax_l;
                 if orf.len() > ay_l + flank_l {
                     let orf_ns = ay_l + flank_l;
@@ -3354,11 +3797,101 @@ fn splice_orf_into_defective_cds_opts(
                         }
                     }
                     let flank_ok = cmp == 0 || eq * 20 >= cmp * 19;
+                    let tail_n_len = patched.len() - ns;
+                    let avail_raw = ((orf.len() - orf_ns) / 3) * 3;
+                    if flank_ok && avail_raw >= 9 {
+                        if avail_raw <= tail_n_len {
+                            // Case A: partial 3' fill — preserve remaining trailing Ns in `[ns + avail_raw..)`
+                            let rep = &orf[orf_ns..orf_ns + avail_raw];
+                            if !rep.contains(&b'N') {
+                                let mut cand = patched.clone();
+                                let mut filled = 0usize;
+                                for off in 0..avail_raw {
+                                    if cand[ns + off] == b'N' {
+                                        cand[ns + off] = rep[off];
+                                        filled += 1;
+                                    }
+                                }
+                                if filled >= 9
+                                    && cand.len().is_multiple_of(3)
+                                    && count_internal_stops_nt(&cand, gc, true).0 <= orig_stops
+                                    && count_non_n(&cand) > count_non_n(&patched)
+                                {
+                                    patched = cand;
+                                    any_spliced = true;
+                                }
+                            }
+                        } else {
+                            // Case B: authentic 3' extension beyond TOGA boundary preserving mod-3 frame
+                            let extra = ((avail_raw - tail_n_len) / 3) * 3;
+                            let eff_avail = tail_n_len + extra;
+                            if !orf[orf_ns..orf_ns + eff_avail].contains(&b'N') {
+                                let mut cand = patched.clone();
+                                let src_fill = &orf[orf_ns..orf_ns + tail_n_len];
+                                let mut filled = 0usize;
+                                for off in 0..tail_n_len {
+                                    if cand[ns + off] == b'N' {
+                                        cand[ns + off] = src_fill[off];
+                                        filled += 1;
+                                    }
+                                }
+                                if extra > 0 {
+                                    cand.extend_from_slice(
+                                        &orf[orf_ns + tail_n_len..orf_ns + eff_avail],
+                                    );
+                                }
+                                if (extra > 0 || filled >= 9)
+                                    && cand.len() >= patched.len()
+                                    && cand.len().is_multiple_of(3)
+                                    && count_internal_stops_nt(&cand, gc, true).0 <= orig_stops
+                                    && count_non_n(&cand) > count_non_n(&patched)
+                                {
+                                    patched = cand;
+                                    any_spliced = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Internal N-run `[ns..ne)` with left anchor only: hardened coordinate- & repeat-guarded partial fill
+            (Some((ax_l, ay_l)), None) if allow_one_sided_internal && ne < orig.len() => {
+                let diag = ay_l as isize - ax_l as isize;
+                let has_competing_diag = anchors_nt.iter().any(|&(ox, oy)| {
+                    ox.abs_diff(ax_l) <= 300 && (oy as isize - ox as isize) != diag
+                });
+                let flank_l = ns - ax_l;
+                if !has_competing_diag && orf.len() > ay_l + flank_l {
+                    let orf_ns = ay_l + flank_l;
+                    let (mut cmp, mut eq) = (0usize, 0usize);
+                    let max_back = ns.min(orf_ns);
+                    let mut flank_start = ns;
+                    for back in 1..=max_back {
+                        let pb = patched[ns - back];
+                        if pb == b'N' {
+                            if cmp >= 36 {
+                                break;
+                            }
+                            continue;
+                        }
+                        cmp += 1;
+                        if pb == orf[orf_ns - back] {
+                            eq += 1;
+                        }
+                        flank_start = ns - back;
+                        if back >= (ns - ax_l) && cmp >= 36 {
+                            break;
+                        }
+                    }
+                    let flank_ok = cmp >= 36 && eq * 50 >= cmp * 49;
                     let avail = orf.len().saturating_sub(orf_ns + 9).min(ne - ns);
                     let fill = (avail / 3) * 3;
                     if flank_ok && fill >= 9 {
                         let rep = &orf[orf_ns..orf_ns + fill];
-                        if !rep.contains(&b'N') {
+                        if !rep.contains(&b'N')
+                            && !is_low_complexity_or_tandem_repeat(&patched[flank_start..ns])
+                            && !is_low_complexity_or_tandem_repeat(rep)
+                        {
                             let mut cand = patched.clone();
                             let mut filled = 0usize;
                             for off in 0..fill {
@@ -3609,6 +4142,10 @@ pub struct SearchAuxDbs {
     pub self_anchors: HashMap<String, Vec<u8>>,
     /// `logical_gene_id -> Vec<(contam_label, sanitized contam CDS bytes)>`
     pub contam_db: HashMap<String, Vec<(String, Vec<u8>)>>,
+    /// `logical_gene_id -> (intact_in_order, intact_in_clade)`
+    pub clade_presence: HashMap<String, (usize, usize)>,
+    /// Contaminant species/labels explicitly permitted as in-clade (e.g. `hg38` for hominids)
+    pub allow_contam_species: HashSet<String>,
 }
 
 impl SearchAuxDbs {
@@ -3616,6 +4153,8 @@ impl SearchAuxDbs {
         Self {
             self_anchors: HashMap::new(),
             contam_db: HashMap::new(),
+            clade_presence: HashMap::new(),
+            allow_contam_species: HashSet::new(),
         }
     }
 
@@ -3644,8 +4183,42 @@ impl SearchAuxDbs {
         Self {
             self_anchors,
             contam_db,
+            clade_presence: HashMap::new(),
+            allow_contam_species: HashSet::new(),
         }
     }
+}
+
+pub fn parse_clade_presence_tsv_str(tsv: &str) -> Result<HashMap<String, (usize, usize)>, String> {
+    let mut map = HashMap::new();
+    for (ln_no, raw_ln) in tsv.lines().enumerate() {
+        let ln = raw_ln.trim();
+        if ln.is_empty() || ln.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = ln.split('\t').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        if ln_no == 0
+            && (cols[0].eq_ignore_ascii_case("logical_gene_id")
+                || cols[0].eq_ignore_ascii_case("gene_id"))
+        {
+            continue;
+        }
+        let in_ord = cols[1].trim().parse::<usize>().map_err(|e| {
+            format!(
+                "Invalid intact_in_order at clade-presence line {}: {e}",
+                ln_no + 1
+            )
+        })?;
+        let in_clade = cols
+            .get(2)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(in_ord);
+        map.insert(split_logical_gene_id(cols[0].trim()), (in_ord, in_clade));
+    }
+    Ok(map)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3656,6 +4229,9 @@ struct SearchPerfStats {
     phase_a_us: std::sync::atomic::AtomicU64,
     phase_b_us: std::sync::atomic::AtomicU64,
     orf_us: std::sync::atomic::AtomicU64,
+    self_anchor_us: std::sync::atomic::AtomicU64,
+    self_anchor_fast: std::sync::atomic::AtomicU64,
+    self_anchor_dp: std::sync::atomic::AtomicU64,
     queries_with_chains: std::sync::atomic::AtomicU64,
     codon_fast_q: std::sync::atomic::AtomicU64,
     hybrid_fall_q: std::sync::atomic::AtomicU64,
@@ -4399,23 +4975,54 @@ impl<'a> SearchContext<'a> {
                 );
             }
 
-            // Self-anchor check (if `--self-anchor` was provided)
+            // Self-anchor check & contamination screen (skip when higher-precedence tier already rejected!)
+            let is_coding_mode = matches!(self.eff_mode, SeqMode::Hybrid | SeqMode::Codon);
+            let tier_pre_rejected =
+                margin < self.opts.min_margin || (is_coding_mode && orf_info.internal_stops > 0);
             let has_self_db = !self.aux.self_anchors.is_empty();
-            let (self_anchor, self_had_60_non_n) =
-                if let Some(self_seq) = self.aux.self_anchors.get(&target.logical_gene_id) {
-                    verify_self_anchor(orf_info.seq_nt.as_bytes(), self_seq, &self.gc)
-                } else {
-                    (
-                        SelfAnchorInfo {
-                            compared_nt: 0,
-                            identity: None,
-                            n_bases_filled: if has_self_db { orf_info.len_nt } else { 0 },
-                            est_t_primary: None,
-                            frameshift_verdict: None,
-                        },
-                        false,
-                    )
-                };
+            let (self_anchor, self_had_60_non_n) = if tier_pre_rejected {
+                (
+                    SelfAnchorInfo {
+                        compared_nt: 0,
+                        identity: None,
+                        n_bases_filled: 0,
+                        est_t_primary: None,
+                        frameshift_verdict: None,
+                    },
+                    false,
+                )
+            } else if let Some(self_seq) = self.aux.self_anchors.get(&target.logical_gene_id) {
+                #[cfg(not(target_arch = "wasm32"))]
+                let tsa = self.perf.enabled.then(std::time::Instant::now);
+                let (info, had_60, _used_fast) =
+                    verify_self_anchor_inner(orf_info.seq_nt.as_bytes(), self_seq, &self.gc);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(t) = tsa {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    self.perf
+                        .self_anchor_us
+                        .fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                    if had_60 {
+                        if _used_fast {
+                            self.perf.self_anchor_fast.fetch_add(1, Relaxed);
+                        } else {
+                            self.perf.self_anchor_dp.fetch_add(1, Relaxed);
+                        }
+                    }
+                }
+                (info, had_60)
+            } else {
+                (
+                    SelfAnchorInfo {
+                        compared_nt: 0,
+                        identity: None,
+                        n_bases_filled: if has_self_db { orf_info.len_nt } else { 0 },
+                        est_t_primary: None,
+                        frameshift_verdict: None,
+                    },
+                    false,
+                )
+            };
 
             // Contamination screen (`--contam-db`) on unanchored guide-only rescues
             let mut contam_check = ContamCheckInfo {
@@ -4425,7 +5032,7 @@ impl<'a> SearchContext<'a> {
                 contam_est_t_primary: None,
             };
             let mut is_contam = false;
-            if !self_had_60_non_n && !orf_info.seq_nt.is_empty() {
+            if !tier_pre_rejected && !self_had_60_non_n && !orf_info.seq_nt.is_empty() {
                 if let Some(contams) = self.aux.contam_db.get(&target.logical_gene_id) {
                 let score_mode = if matches!(self.eff_mode, SeqMode::Hybrid | SeqMode::Codon)
                     && orf_info.len_nt >= 30
@@ -4489,6 +5096,9 @@ impl<'a> SearchContext<'a> {
                 };
 
                 for (c_label, c_bytes) in contams {
+                    if self.aux.allow_contam_species.contains(c_label.as_str()) {
+                        continue;
+                    }
                     let px_c = PreparedSeq::new(
                         EncodedSeq::from_raw(
                             &RawSeq {
@@ -4532,22 +5142,34 @@ impl<'a> SearchContext<'a> {
                         contam_check.contam_mdl_nats = Some(c_res.mdl_gain_nats);
                         contam_check.contam_est_t_primary = Some(c_res.est_t_primary);
                     }
-                    // 3-clause contamination rejection rule (Section 3.2):
-                    // 1. \Delta L_contam > \Delta L_guide + 15.0 nats
-                    // 2. \hat{t}_primary(contam) < 0.015
-                    // 3. \hat{t}_primary(guide) > 0.025 (protects ultra-conserved histones/ubiquitin!)
-                    if c_res.mdl_gain_nats > guide_res.mdl_gain_nats + 15.0
+                    // 3-clause contamination rejection rule (Section 3.2) PLUS outgroup-guide-equals-contaminant guard:
+                    // 1. Classic: \Delta L_contam > \Delta L_guide + 15.0 nats && t_contam < 0.015 && t_guide > 0.025
+                    // 2. Outgroup guide: guide itself is near-identical (>=98% nt) to the contaminant AND
+                    //    contaminant scores at least as well as guide (`\Delta L_contam + 2.0 >= \Delta L_guide`) with t_contam < 0.015
+                    let classic_contam = c_res.mdl_gain_nats > guide_res.mdl_gain_nats + 15.0
                         && c_res.est_t_primary < 0.015
-                        && guide_res.est_t_primary > 0.025
-                    {
+                        && guide_res.est_t_primary > 0.025;
+                    let outgroup_guide_contam = c_res.est_t_primary < 0.015
+                        && c_res.mdl_gain_nats + 2.0 >= guide_res.mdl_gain_nats
+                        && self.eff_mode != SeqMode::Protein
+                        && guide_near_identical_to_contam(&target.seq_bytes, c_bytes);
+                    if classic_contam || outgroup_guide_contam {
                         is_contam = true;
                     }
                 }
                 }
             }
 
+            let clade_absent = !tier_pre_rejected
+                && !self_had_60_non_n
+                && self.opts.clade_presence_min > 0
+                && self
+                    .aux
+                    .clade_presence
+                    .get(&target.logical_gene_id)
+                    .is_some_and(|&(in_ord, _)| in_ord < self.opts.clade_presence_min);
+
             // Tier assignment in strict precedence order
-            let is_coding_mode = matches!(self.eff_mode, SeqMode::Hybrid | SeqMode::Codon);
             let tier = if margin < self.opts.min_margin {
                 RescueTier::ParalogAmbiguous
             } else if is_coding_mode && orf_info.internal_stops > 0 {
@@ -4563,6 +5185,8 @@ impl<'a> SearchContext<'a> {
                 } else {
                     RescueTier::RescuedRejectedSelfMismatch
                 }
+            } else if clade_absent {
+                RescueTier::CladeAbsentRejected
             } else if is_contam {
                 RescueTier::ContamRejected
             } else if has_self_db || !self.aux.contam_db.is_empty() || is_coding_mode {
@@ -4591,6 +5215,7 @@ impl<'a> SearchContext<'a> {
                 frameshifts,
                 self_anchor,
                 contam_check,
+                phylo_check: None,
                 tier,
                 patch_action: None,
             });
@@ -4616,7 +5241,7 @@ pub fn apply_patches_to_targets(
     min_margin: f64,
     gc: &GeneticCode,
 ) -> Vec<PatchedSequenceResult> {
-    apply_patches_to_targets_opts(defective_targets, hits, min_margin, gc, false)
+    apply_patches_to_targets_full(defective_targets, hits, min_margin, gc, false, false)
 }
 
 pub fn apply_patches_to_targets_opts(
@@ -4625,6 +5250,24 @@ pub fn apply_patches_to_targets_opts(
     min_margin: f64,
     gc: &GeneticCode,
     merge_all_contigs: bool,
+) -> Vec<PatchedSequenceResult> {
+    apply_patches_to_targets_full(
+        defective_targets,
+        hits,
+        min_margin,
+        gc,
+        merge_all_contigs,
+        false,
+    )
+}
+
+pub fn apply_patches_to_targets_full(
+    defective_targets: &[RawSeq],
+    hits: &mut [SearchHitRecord],
+    min_margin: f64,
+    gc: &GeneticCode,
+    merge_all_contigs: bool,
+    allow_one_sided_internal: bool,
 ) -> Vec<PatchedSequenceResult> {
     // Group clean qualifying hits by `target_id`, ranked by `(orf_len_nt, mdl_gain_nats)`
     let mut best_hits_by_gene: HashMap<String, Vec<usize>> = HashMap::new();
@@ -4652,103 +5295,128 @@ pub fn apply_patches_to_targets_opts(
         });
     }
 
-    let mut results = Vec::with_capacity(defective_targets.len());
-    for def_seq in defective_targets {
-        let gid = split_logical_gene_id(&def_seq.id);
-        let mut cur_bytes = sanitize_target_bytes(&def_seq.raw_bytes, false);
-        let orig_len = cur_bytes.len();
-        let orig_non_n = cur_bytes
-            .iter()
-            .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
-            .count();
-        let (orig_stops, _) = count_internal_stops_nt(&cur_bytes, gc, true);
+    let passes: &[bool] = if allow_one_sided_internal {
+        &[false, true]
+    } else {
+        &[false]
+    };
 
-        let mut applied_action = PatchAction::SkippedNoGain;
-        let mut winning_qid: Option<String> = None;
+    let per_target: Vec<(PatchedSequenceResult, Vec<(usize, String)>)> = defective_targets
+        .par_iter()
+        .map(|def_seq| {
+            let gid = split_logical_gene_id(&def_seq.id);
+            let mut cur_bytes = sanitize_target_bytes(&def_seq.raw_bytes, false);
+            let orig_len = cur_bytes.len();
+            let orig_non_n = cur_bytes
+                .iter()
+                .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+                .count();
+            let (orig_stops, _) = count_internal_stops_nt(&cur_bytes, gc, true);
 
-        if let Some(h_indices) = best_hits_by_gene.get(gid.as_str()) {
-            // Pass 1: prefer two-sided bridging / full-ORF splices; Pass 2: one-sided partial N-fills
-            for allow_one_sided_internal in [false, true] {
-                if !cur_bytes.contains(&b'N')
-                    || (!merge_all_contigs && applied_action != PatchAction::SkippedNoGain)
-                {
-                    break;
-                }
-                for &h_idx in h_indices {
-                    if allow_one_sided_internal
-                        && hits[h_idx].patch_action.as_deref()
-                            != Some(PatchAction::SkippedNoGain.as_str())
-                    {
-                        continue;
-                    }
-                    let patch = splice_orf_into_defective_cds_opts(
-                        &def_seq.id,
-                        &cur_bytes,
-                        hits[h_idx].orf.seq_nt.as_bytes(),
-                        Some(&hits[h_idx].query_id),
-                        gc,
-                        allow_one_sided_internal,
-                    );
-                    hits[h_idx].patch_action = Some(patch.action.as_str().to_string());
-                    if matches!(
-                        patch.action,
-                        PatchAction::AddedAbsentCds
-                            | PatchAction::ReplacedFullOrf
-                            | PatchAction::SplicedNgapInplace
-                    ) {
-                        cur_bytes = patch.patched_seq.into_bytes();
-                        applied_action = patch.action;
-                        if winning_qid.is_none() {
-                            winning_qid = Some(hits[h_idx].query_id.clone());
-                        }
-                        if !merge_all_contigs || !cur_bytes.contains(&b'N') {
+            let mut applied_action = PatchAction::SkippedNoGain;
+            let mut winning_qid: Option<String> = None;
+            let mut local_actions: Vec<(usize, String)> = Vec::new();
+
+            let has_gap_or_empty = cur_bytes.is_empty() || cur_bytes.contains(&b'N');
+            if has_gap_or_empty {
+                if let Some(h_indices) = best_hits_by_gene.get(gid.as_str()) {
+                    let mut hit_act: Vec<Option<PatchAction>> = vec![None; h_indices.len()];
+                    for &allow_one in passes {
+                        if !cur_bytes.is_empty() && !cur_bytes.contains(&b'N')
+                            || (!merge_all_contigs && applied_action != PatchAction::SkippedNoGain)
+                        {
                             break;
+                        }
+                        for (pos_i, &h_idx) in h_indices.iter().enumerate() {
+                            if allow_one && hit_act[pos_i] != Some(PatchAction::SkippedNoGain) {
+                                continue;
+                            }
+                            let patch = splice_orf_into_defective_cds_opts(
+                                &def_seq.id,
+                                &cur_bytes,
+                                hits[h_idx].orf.seq_nt.as_bytes(),
+                                Some(&hits[h_idx].query_id),
+                                gc,
+                                allow_one,
+                            );
+                            hit_act[pos_i] = Some(patch.action);
+                            if matches!(
+                                patch.action,
+                                PatchAction::AddedAbsentCds
+                                    | PatchAction::ReplacedFullOrf
+                                    | PatchAction::SplicedNgapInplace
+                            ) {
+                                cur_bytes = patch.patched_seq.into_bytes();
+                                applied_action = patch.action;
+                                if winning_qid.is_none() {
+                                    winning_qid = Some(hits[h_idx].query_id.clone());
+                                }
+                                if !merge_all_contigs || !cur_bytes.contains(&b'N') {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for (pos_i, &h_idx) in h_indices.iter().enumerate() {
+                        if let Some(act) = hit_act[pos_i] {
+                            local_actions.push((h_idx, act.as_str().to_string()));
                         }
                     }
                 }
             }
-        }
 
-        let patched_non_n = cur_bytes
-            .iter()
-            .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
-            .count();
-        let (patched_stops, _) = count_internal_stops_nt(&cur_bytes, gc, true);
-        if matches!(
-            applied_action,
-            PatchAction::AddedAbsentCds
-                | PatchAction::ReplacedFullOrf
-                | PatchAction::SplicedNgapInplace
-        ) {
-            assert_eq!(
-                cur_bytes.len() % 3,
-                0,
-                "Patched sequence '{}' violated mod-3 frame invariant",
-                def_seq.id
-            );
-            assert!(
-                patched_non_n > orig_non_n,
-                "Patched sequence '{}' violated strict monotonic non-N base gain",
-                def_seq.id
-            );
-            assert!(
-                patched_stops <= orig_stops,
-                "Patched sequence '{}' introduced internal stop codons",
-                def_seq.id
-            );
-        }
+            let patched_non_n = cur_bytes
+                .iter()
+                .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+                .count();
+            let (patched_stops, _) = count_internal_stops_nt(&cur_bytes, gc, true);
+            if matches!(
+                applied_action,
+                PatchAction::AddedAbsentCds
+                    | PatchAction::ReplacedFullOrf
+                    | PatchAction::SplicedNgapInplace
+            ) {
+                assert_eq!(
+                    cur_bytes.len() % 3,
+                    0,
+                    "Patched sequence '{}' violated mod-3 frame invariant",
+                    def_seq.id
+                );
+                assert!(
+                    patched_non_n > orig_non_n,
+                    "Patched sequence '{}' violated strict monotonic non-N base gain",
+                    def_seq.id
+                );
+                assert!(
+                    patched_stops <= orig_stops,
+                    "Patched sequence '{}' introduced internal stop codons",
+                    def_seq.id
+                );
+            }
 
-        results.push(PatchedSequenceResult {
-            target_id: def_seq.id.clone(),
-            action: applied_action,
-            orig_len_nt: orig_len,
-            patched_len_nt: cur_bytes.len(),
-            orig_non_n,
-            patched_non_n,
-            internal_stops: patched_stops,
-            patched_seq: String::from_utf8_lossy(&cur_bytes).into_owned(),
-            source_query_id: winning_qid,
-        });
+            (
+                PatchedSequenceResult {
+                    target_id: def_seq.id.clone(),
+                    action: applied_action,
+                    orig_len_nt: orig_len,
+                    patched_len_nt: cur_bytes.len(),
+                    orig_non_n,
+                    patched_non_n,
+                    internal_stops: patched_stops,
+                    patched_seq: String::from_utf8_lossy(&cur_bytes).into_owned(),
+                    source_query_id: winning_qid,
+                },
+                local_actions,
+            )
+        })
+        .collect();
+
+    let mut results = Vec::with_capacity(per_target.len());
+    for (res, local_actions) in per_target {
+        results.push(res);
+        for (h_idx, act) in local_actions {
+            hits[h_idx].patch_action = Some(act);
+        }
     }
     results
 }
@@ -4874,6 +5542,713 @@ pub fn run_cli_index(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub fn parse_taxonomy_tsv_str(tsv: &str) -> Result<HashMap<String, String>, String> {
+    let mut map = HashMap::new();
+    for (ln_no, raw_ln) in tsv.lines().enumerate() {
+        let ln = raw_ln.trim();
+        if ln.is_empty() || ln.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = ln.split('\t').collect();
+        if cols.len() < 2 {
+            let ws: Vec<&str> = ln.split_whitespace().collect();
+            if ws.len() < 2 {
+                continue;
+            }
+            if ln_no == 0
+                && (ws[0].eq_ignore_ascii_case("assembly")
+                    || ws[0].eq_ignore_ascii_case("asm")
+                    || ws[0].eq_ignore_ascii_case("species"))
+            {
+                continue;
+            }
+            map.insert(ws[0].to_string(), ws[1].to_string());
+            continue;
+        }
+        if ln_no == 0
+            && (cols[0].trim().eq_ignore_ascii_case("assembly")
+                || cols[0].trim().eq_ignore_ascii_case("asm")
+                || cols[0].trim().eq_ignore_ascii_case("species"))
+        {
+            continue;
+        }
+        map.insert(cols[0].trim().to_string(), cols[1].trim().to_string());
+    }
+    Ok(map)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_sentinel_species(raw_target_id: &str, tax_map: &HashMap<String, String>) -> String {
+    if let Some((_, rhs)) = raw_target_id.rsplit_once("::") {
+        if !rhs.is_empty() && (tax_map.contains_key(rhs) || !raw_target_id.contains("__")) {
+            return rhs.to_string();
+        }
+    }
+    if let Some((_, rhs)) = raw_target_id.rsplit_once("__") {
+        if !rhs.is_empty() {
+            return rhs.to_string();
+        }
+    }
+    if let Some((lhs, rhs)) = raw_target_id.split_once('|') {
+        if tax_map.contains_key(lhs) {
+            return lhs.to_string();
+        }
+        if tax_map.contains_key(rhs) {
+            return rhs.to_string();
+        }
+        if !lhs.is_empty() {
+            return lhs.to_string();
+        }
+    }
+    raw_target_id.to_string()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_pan_species_cds_fa(
+    raw_seqs: &[RawSeq],
+    tax_map: &HashMap<String, String>,
+    is_protein: bool,
+) -> HashMap<String, Vec<(String, Vec<u8>)>> {
+    let mut by_gene: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
+    for s in raw_seqs {
+        let clean = sanitize_target_bytes(&s.raw_bytes, is_protein);
+        if clean.is_empty() {
+            continue;
+        }
+        let sp = extract_sentinel_species(&s.id, tax_map);
+        let gid = if let Some((g, _)) = s.id.split_once("::") {
+            g.to_string()
+        } else if let Some((_, g)) = s.id.split_once('|') {
+            g.to_string()
+        } else if let Some((g, rhs)) = s.id.rsplit_once("__") {
+            if rhs == sp {
+                g.to_string()
+            } else {
+                s.id.clone()
+            }
+        } else {
+            s.id.clone()
+        };
+        by_gene.entry(gid).or_default().push((sp, clean));
+    }
+    by_gene
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_phylo_place_filter(
+    hits: &mut [SearchHitRecord],
+    phylo_by_gene: &HashMap<String, Vec<(String, Vec<u8>)>>,
+    tax_map: &HashMap<String, String>,
+    expected_order: &str,
+) {
+    let placements: Vec<(usize, Option<PhyloPlaceInfo>, bool)> = hits
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, h)| {
+            if h.tier != RescueTier::RescuedGuideOnly || h.orf.seq_nt.is_empty() {
+                return None;
+            }
+            let refs = phylo_by_gene.get(h.target_id.as_str())?;
+            let orf_bytes = h.orf.seq_nt.as_bytes();
+            let mut best_in: Option<(String, f64)> = None;
+            let mut best_out: Option<(String, String, f64)> = None;
+            let mut seen_orders: HashSet<&str> = HashSet::new();
+
+            for (sp, ref_seq) in refs {
+                let ord = tax_map
+                    .get(sp.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("Unknown");
+                if let Some((_cmp, d)) = gap_excluded_jc_distance(orf_bytes, ref_seq) {
+                    seen_orders.insert(ord);
+                    if ord == expected_order {
+                        if best_in.as_ref().is_none_or(|(_, prev_d)| d < *prev_d) {
+                            best_in = Some((sp.clone(), d));
+                        }
+                    } else if best_out.as_ref().is_none_or(|(_, _, prev_d)| d < *prev_d) {
+                        best_out = Some((sp.clone(), ord.to_string(), d));
+                    }
+                }
+            }
+
+            if best_in.is_none() && best_out.is_none() {
+                return None;
+            }
+            let placed_foreign = match (&best_in, &best_out) {
+                (Some((_, d_in)), Some((_, _, d_out))) => *d_out < 0.03 && *d_out + 0.01 < *d_in,
+                (None, Some((_, _, d_out))) => *d_out < 0.015,
+                _ => false,
+            };
+            let info = PhyloPlaceInfo {
+                compared_orders: seen_orders.len(),
+                best_in_order_species: best_in.as_ref().map(|x| x.0.clone()),
+                best_in_order_dist: best_in.map(|x| x.1),
+                best_foreign_species: best_out.as_ref().map(|x| x.0.clone()),
+                best_foreign_order: best_out.as_ref().map(|x| x.1.clone()),
+                best_foreign_dist: best_out.map(|x| x.2),
+                placed_foreign,
+            };
+            Some((idx, Some(info), placed_foreign))
+        })
+        .collect();
+
+    for (idx, info, reject) in placements {
+        hits[idx].phylo_check = info;
+        if reject {
+            hits[idx].tier = RescueTier::PhyloRejected;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn apply_relative_ka_filter(hits: &mut [SearchHitRecord], seen_kas: &[f32], frac: f64) {
+    if frac <= 0.0 || seen_kas.is_empty() {
+        return;
+    }
+    let mut tmp = seen_kas.to_vec();
+    let mid = tmp.len() / 2;
+    let med_ka = *tmp
+        .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+        .1 as f64;
+    let ka_floor = frac * med_ka;
+    for h in hits {
+        if h.tier == RescueTier::RescuedGuideOnly && h.ka.is_some_and(|v| v < ka_floor) {
+            h.tier = RescueTier::LowExpressionRejected;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_fasta_stream_reader(qp: &str) -> Result<(Box<dyn BufRead>, Option<std::process::Child>), String> {
+    if qp == "-" {
+        let stdin = Box::leak(Box::new(io::stdin()));
+        Ok((Box::new(BufReader::with_capacity(1 << 20, stdin.lock())), None))
+    } else if qp.ends_with(".zst") {
+        let mut child = std::process::Command::new("zstd")
+            .args(["-dc", "-q", qp])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed spawning 'zstd -dc -q {qp}': {e}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| format!("Failed capturing stdout of zstd for '{qp}'"))?;
+        Ok((Box::new(BufReader::with_capacity(1 << 20, stdout)), Some(child)))
+    } else {
+        let f = File::open(qp).map_err(|e| format!("Failed opening FASTA '{qp}': {e}"))?;
+        Ok((Box::new(BufReader::with_capacity(1 << 20, f)), None))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FingerprintReport {
+    pub expected_species: String,
+    pub expected_order: String,
+    pub queries_processed: usize,
+    pub total_tight_hits: usize,
+    pub target_tight_hits: usize,
+    pub expected_order_tight_hits: usize,
+    pub foreign_order_tight_hits: usize,
+    pub top_foreign_species: Option<String>,
+    pub top_foreign_species_hits: usize,
+    pub top_foreign_order: Option<String>,
+    pub top_foreign_order_hits: usize,
+    pub contamination_ratio: f64,
+    pub verdict: String,
+    pub wall_s: f64,
+    pub species_tight_counts: BTreeMap<String, usize>,
+    pub order_tight_counts: BTreeMap<String, usize>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn evaluate_fingerprint_queries(
+    main_ctx: &SearchContext<'_>,
+    target_ctx: Option<&SearchContext<'_>>,
+    queries: &[QueryRecord],
+    expected_species: &str,
+    expected_order: &str,
+    tax_map: &HashMap<String, String>,
+    min_mdl: f64,
+    min_margin: f64,
+    min_ortho_q: u8,
+    max_t: f64,
+    min_sentinel_hits: usize,
+    contam_min_hits: usize,
+    contam_max_frac: f64,
+    elapsed_s: f64,
+) -> FingerprintReport {
+    let mut sp_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ord_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut total_tight = 0usize;
+
+    let per_q: Vec<Option<(String, String)>> = queries
+        .par_iter()
+        .map(|q| {
+            if q.raw_bytes.is_empty() || q.raw_bytes.len() < main_ctx.opts.min_len {
+                return None;
+            }
+            if main_ctx.opts.min_ka > 0.0 && !q.ka.is_some_and(|v| v >= main_ctx.opts.min_ka) {
+                return None;
+            }
+            let mut cands: Vec<(String, String, f64, f64)> = Vec::new();
+            for h in main_ctx.search_one_query(q) {
+                let sp = extract_sentinel_species(&h.target_id, tax_map);
+                cands.push((sp, h.target_id, h.mdl_gain_nats, h.est_t_primary));
+            }
+            if let Some(tctx) = target_ctx {
+                for h in tctx.search_one_query(q) {
+                    cands.push((
+                        expected_species.to_string(),
+                        h.target_id,
+                        h.mdl_gain_nats,
+                        h.est_t_primary,
+                    ));
+                }
+            }
+            if cands.is_empty() {
+                return None;
+            }
+            cands.sort_by(|a, b| {
+                b.2.total_cmp(&a.2)
+                    .then_with(|| a.0.cmp(&b.0))
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let (ref top_sp, ref top_tid, dl1, t_prim) = cands[0];
+            if dl1 < min_mdl || t_prim > max_t {
+                return None;
+            }
+            let dl2 = cands
+                .iter()
+                .skip(1)
+                .find(|(sp, tid, _, _)| sp != top_sp || tid != top_tid)
+                .map(|x| x.2.max(0.0))
+                .unwrap_or(0.0);
+            let margin = dl1 - dl2;
+            let ortho_q = ((10.0 * margin.max(0.0)) / std::f64::consts::LN_10)
+                .floor()
+                .clamp(0.0, 60.0) as u8;
+            if margin < min_margin || ortho_q < min_ortho_q {
+                return None;
+            }
+            let ord = if top_sp == expected_species {
+                tax_map
+                    .get(top_sp)
+                    .cloned()
+                    .unwrap_or_else(|| expected_order.to_string())
+            } else {
+                tax_map
+                    .get(top_sp)
+                    .cloned()
+                    .unwrap_or_else(|| "Unknown".to_string())
+            };
+            Some((top_sp.clone(), ord))
+        })
+        .collect();
+
+    for hit_opt in per_q.into_iter().flatten() {
+        let (sp, ord) = hit_opt;
+        total_tight += 1;
+        *sp_counts.entry(sp).or_insert(0) += 1;
+        *ord_counts.entry(ord).or_insert(0) += 1;
+    }
+
+    finalize_fingerprint_report(
+        expected_species,
+        expected_order,
+        tax_map,
+        queries.len(),
+        total_tight,
+        sp_counts,
+        ord_counts,
+        min_sentinel_hits,
+        contam_min_hits,
+        contam_max_frac,
+        elapsed_s,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn finalize_fingerprint_report(
+    expected_species: &str,
+    expected_order: &str,
+    tax_map: &HashMap<String, String>,
+    queries_processed: usize,
+    total_tight_hits: usize,
+    species_tight_counts: BTreeMap<String, usize>,
+    order_tight_counts: BTreeMap<String, usize>,
+    min_sentinel_hits: usize,
+    contam_min_hits: usize,
+    contam_max_frac: f64,
+    wall_s: f64,
+) -> FingerprintReport {
+    let target_tight_hits = species_tight_counts.get(expected_species).copied().unwrap_or(0);
+    let expected_order_tight_hits = order_tight_counts.get(expected_order).copied().unwrap_or(0);
+    let foreign_order_tight_hits: usize = order_tight_counts
+        .iter()
+        .filter(|(ord, _)| ord.as_str() != expected_order)
+        .map(|(_, &c)| c)
+        .sum();
+
+    let (top_foreign_order, top_foreign_order_hits) = order_tight_counts
+        .iter()
+        .filter(|(ord, _)| ord.as_str() != expected_order)
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(o, &c)| (Some(o.clone()), c))
+        .unwrap_or((None, 0));
+
+    let (top_foreign_species, top_foreign_species_hits) = species_tight_counts
+        .iter()
+        .filter(|(sp, _)| {
+            sp.as_str() != expected_species
+                && tax_map.get(sp.as_str()).map(String::as_str) != Some(expected_order)
+        })
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .map(|(s, &c)| (Some(s.clone()), c))
+        .unwrap_or((None, 0));
+
+    let denom = (expected_order_tight_hits + foreign_order_tight_hits) as f64;
+    let contamination_ratio = if denom > 0.0 {
+        foreign_order_tight_hits as f64 / denom
+    } else {
+        0.0
+    };
+
+    let verdict = if total_tight_hits < min_sentinel_hits {
+        "LOW_YIELD"
+    } else if expected_order_tight_hits < top_foreign_order_hits {
+        "QUARANTINE_MISLABELED"
+    } else if top_foreign_species_hits >= contam_min_hits
+        && contamination_ratio >= contam_max_frac
+    {
+        "QUARANTINE_CONTAMINATED"
+    } else {
+        "PASS"
+    }
+    .to_string();
+
+    FingerprintReport {
+        expected_species: expected_species.to_string(),
+        expected_order: expected_order.to_string(),
+        queries_processed,
+        total_tight_hits,
+        target_tight_hits,
+        expected_order_tight_hits,
+        foreign_order_tight_hits,
+        top_foreign_species,
+        top_foreign_species_hits,
+        top_foreign_order,
+        top_foreign_order_hits,
+        contamination_ratio,
+        verdict,
+        wall_s,
+        species_tight_counts,
+        order_tight_counts,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_cli_fingerprint(args: &[String]) -> Result<(), String> {
+    let mut db_path: Option<String> = None;
+    let mut target_sentinels_path: Option<String> = None;
+    let mut query_path: Option<String> = None;
+    let mut expected_species: Option<String> = None;
+    let mut expected_order: Option<String> = None;
+    let mut taxonomy_path: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut min_ka = 5.0f64;
+    let mut min_len = 120usize;
+    let mut min_mdl = 50.0f64;
+    let mut min_margin = 10.0f64;
+    let mut seed_mode = SeedMode::Nt;
+    let mut max_t = 0.025f64;
+    let mut min_ortho_q = 20u8;
+    let mut min_sentinel_hits = 50usize;
+    let mut contam_min_hits = 20usize;
+    let mut contam_max_frac = 0.03f64;
+    let mut batch_size = 2048usize;
+    let mut threads: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next_val = |idx: &mut usize| -> Result<&str, String> {
+            *idx += 1;
+            args.get(*idx)
+                .map(String::as_str)
+                .ok_or_else(|| format!("Missing value for {flag}"))
+        };
+        match flag {
+            "-h" | "--help" => {
+                eprintln!(
+                    "Usage: squint fingerprint --db <sentinels.sqi|fa> [--target-sentinels <target.fa>] --query <reads.fa|reads.fa.zst|-> --expected-species <ASM> --expected-order <ORDER> [--taxonomy <asm_to_order.tsv>] [-o run_qc.json] [--min-ka 5.0] [--min-len 120] [--min-mdl 50.0] [--min-margin 10.0] [--seed-mode nt|auto] [--max-t 0.025] [--min-ortho-q 20] [--min-sentinel-hits 50] [--contam-min-hits 20] [--contam-max-frac 0.03] [-T threads] [--batch-size 2048]"
+                );
+                return Ok(());
+            }
+            "--db" => db_path = Some(next_val(&mut i)?.to_string()),
+            "--target-sentinels" => target_sentinels_path = Some(next_val(&mut i)?.to_string()),
+            "--query" | "-q" => query_path = Some(next_val(&mut i)?.to_string()),
+            "--expected-species" => expected_species = Some(next_val(&mut i)?.to_string()),
+            "--expected-order" => expected_order = Some(next_val(&mut i)?.to_string()),
+            "--taxonomy" => taxonomy_path = Some(next_val(&mut i)?.to_string()),
+            "-o" | "--out" | "--output" => out_path = Some(next_val(&mut i)?.to_string()),
+            "--min-ka" => {
+                min_ka = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --min-ka: {e}"))?
+            }
+            "--min-len" => {
+                min_len = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --min-len: {e}"))?
+            }
+            "--min-mdl" => {
+                min_mdl = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --min-mdl: {e}"))?
+            }
+            "--min-margin" => {
+                min_margin = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --min-margin: {e}"))?
+            }
+            "--seed-mode" => seed_mode = SeedMode::parse_str(next_val(&mut i)?)?,
+            "--max-t" => {
+                max_t = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --max-t: {e}"))?
+            }
+            "--min-ortho-q" => {
+                min_ortho_q = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --min-ortho-q: {e}"))?
+            }
+            "--min-sentinel-hits" => {
+                min_sentinel_hits = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --min-sentinel-hits: {e}"))?
+            }
+            "--contam-min-hits" => {
+                contam_min_hits = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --contam-min-hits: {e}"))?
+            }
+            "--contam-max-frac" => {
+                contam_max_frac = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --contam-max-frac: {e}"))?
+            }
+            "--batch-size" => {
+                batch_size = next_val(&mut i)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("Invalid --batch-size: {e}"))?
+                    .max(1)
+            }
+            "-T" | "--threads" => {
+                threads = Some(
+                    next_val(&mut i)?
+                        .parse::<usize>()
+                        .map_err(|e| format!("Invalid -T: {e}"))?
+                        .max(1),
+                );
+            }
+            arg if (arg == "-" || !arg.starts_with('-')) => {
+                if db_path.is_none() {
+                    db_path = Some(arg.to_string());
+                } else if query_path.is_none() {
+                    query_path = Some(arg.to_string());
+                } else {
+                    return Err(format!("Unexpected positional argument: '{arg}'"));
+                }
+            }
+            other => return Err(format!("Unrecognized squint fingerprint argument: '{other}'")),
+        }
+        i += 1;
+    }
+
+    let (Some(dbp), Some(qp), Some(exp_sp), Some(exp_ord)) =
+        (db_path, query_path, expected_species, expected_order)
+    else {
+        return Err(
+            "Usage: squint fingerprint --db <sentinels.sqi|fa> --query <reads.fa|zst|-> --expected-species <ASM> --expected-order <ORDER> [options]"
+                .to_string(),
+        );
+    };
+    if let Some(t) = threads {
+        let _ = rayon::ThreadPoolBuilder::new().num_threads(t).build_global();
+    }
+
+    let t0 = std::time::Instant::now();
+    let mut tax_map: HashMap<String, String> = if let Some(ref tp) = taxonomy_path {
+        let s = fs::read_to_string(tp).map_err(|e| format!("Failed reading '{tp}': {e}"))?;
+        parse_taxonomy_tsv_str(&s)?
+    } else {
+        HashMap::new()
+    };
+    tax_map.entry(exp_sp.clone()).or_insert_with(|| exp_ord.clone());
+
+    let db_p = Path::new(&dbp);
+    let mut main_idx = if is_sqi_file(db_p) {
+        SquintIndex::read_from_file(db_p)?
+    } else {
+        let raw_targets = load_targets_from_path(db_p, HdbTargetPolicy::Auto)?;
+        let idx_opts = IndexOptions {
+            mode: SeqMode::Hybrid,
+            seed_mode: if seed_mode == SeedMode::Auto {
+                SeedMode::Both
+            } else {
+                seed_mode
+            },
+            ..IndexOptions::default()
+        };
+        SquintIndex::build(&raw_targets, idx_opts)
+    };
+    // Ensure every `(gene, species)` sentinel in `main_idx` stays distinct for cross-species competition
+    for t in &mut main_idx.targets {
+        t.logical_gene_id = t.target_id.clone();
+    }
+
+    let target_idx_opt: Option<SquintIndex> = if let Some(ref tsp) = target_sentinels_path {
+        let mut raw_t = load_targets_from_path(Path::new(tsp), HdbTargetPolicy::Auto)?;
+        for r in &mut raw_t {
+            let gid = split_logical_gene_id(&r.id);
+            r.id = format!("{gid}::{exp_sp}");
+        }
+        let mut t_idx = SquintIndex::build(&raw_t, main_idx.opts.clone());
+        for t in &mut t_idx.targets {
+            t.logical_gene_id = t.target_id.clone();
+        }
+        Some(t_idx)
+    } else {
+        None
+    };
+
+    let s_opts = SearchOptions {
+        mode: Some(main_idx.opts.mode),
+        seed_mode,
+        strand: StrandMode::Both,
+        min_ka,
+        min_len,
+        min_mdl: (min_mdl * 0.5).max(10.0),
+        min_margin: 0.0,
+        max_candidates: 6,
+        top_k: 4,
+        ..SearchOptions::default()
+    };
+    let aux = SearchAuxDbs::empty();
+    let main_ctx = SearchContext::new(&main_idx, s_opts.clone(), &aux);
+    let target_ctx_opt = target_idx_opt
+        .as_ref()
+        .map(|ti| SearchContext::new(ti, s_opts, &aux));
+
+    let eff_is_protein = main_idx.opts.mode == SeqMode::Protein;
+    let qp_ref = &qp;
+    let mut queries_processed = 0usize;
+    let mut total_tight_hits = 0usize;
+    let mut sp_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ord_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    std::thread::scope(|scope| -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<QueryRecord>, String>>(2);
+        let reader_handle = scope.spawn(move || {
+            let (buf_read, mut child_opt) = match open_fasta_stream_reader(qp_ref) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let mut stream =
+                StreamingFastaBatchReader::new(buf_read, min_ka, min_len, eff_is_protein);
+            loop {
+                match stream.next_batch(batch_size) {
+                    Ok(batch) if batch.is_empty() => break,
+                    Ok(batch) => {
+                        if tx.send(Ok(batch)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+            if let Some(ref mut child) = child_opt {
+                let _ = child.wait();
+            }
+        });
+
+        for msg in rx {
+            let batch = msg?;
+            queries_processed += batch.len();
+            let rep = evaluate_fingerprint_queries(
+                &main_ctx,
+                target_ctx_opt.as_ref(),
+                &batch,
+                &exp_sp,
+                &exp_ord,
+                &tax_map,
+                min_mdl,
+                min_margin,
+                min_ortho_q,
+                max_t,
+                min_sentinel_hits,
+                contam_min_hits,
+                contam_max_frac,
+                0.0,
+            );
+            total_tight_hits += rep.total_tight_hits;
+            for (sp, cnt) in rep.species_tight_counts {
+                *sp_counts.entry(sp).or_insert(0) += cnt;
+            }
+            for (ord, cnt) in rep.order_tight_counts {
+                *ord_counts.entry(ord).or_insert(0) += cnt;
+            }
+        }
+        if reader_handle.join().is_err() {
+            return Err("Reader thread panicked during fingerprint streaming".to_string());
+        }
+        Ok(())
+    })?;
+
+    let report = finalize_fingerprint_report(
+        &exp_sp,
+        &exp_ord,
+        &tax_map,
+        queries_processed,
+        total_tight_hits,
+        sp_counts,
+        ord_counts,
+        min_sentinel_hits,
+        contam_min_hits,
+        contam_max_frac,
+        t0.elapsed().as_secs_f64(),
+    );
+    let json_s = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("Failed serializing fingerprint report: {e}"))?;
+    if let Some(ref op) = out_path {
+        fs::write(op, format!("{json_s}\n"))
+            .map_err(|e| format!("Failed writing '{op}': {e}"))?;
+    } else {
+        println!("{json_s}");
+    }
+    eprintln!(
+        "[squint fingerprint] verdict={} | queries={} | tight_hits={} (target={} expected_order={} foreign_order={} contam_ratio={:.4}) | time={:.2}s",
+        report.verdict,
+        report.queries_processed,
+        report.total_tight_hits,
+        report.target_tight_hits,
+        report.expected_order_tight_hits,
+        report.foreign_order_tight_hits,
+        report.contamination_ratio,
+        report.wall_s,
+    );
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_cli_search(args: &[String]) -> Result<(), String> {
     let mut target_path: Option<String> = None;
     let mut query_path: Option<String> = None;
@@ -4882,9 +6257,17 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
     let mut out_orfs: Option<String> = None;
     let mut self_anchor_path: Option<String> = None;
     let mut contam_db_path: Option<String> = None;
+    let mut clade_presence_path: Option<String> = None;
+    let mut clade_min_explicit: Option<usize> = None;
+    let mut allow_contam_species: HashSet<String> = HashSet::new();
+    let mut phylo_place_path: Option<String> = None;
+    let mut expected_order: Option<String> = None;
+    let mut expected_species: Option<String> = None;
+    let mut taxonomy_path: Option<String> = None;
     let mut splice_targets_path: Option<String> = None;
     let mut out_patched_path: Option<String> = None;
     let mut merge_all_contigs = false;
+    let mut allow_one_sided_internal = false;
     let mut adjudicate_bubbles_path: Option<String> = None;
     let mut out_bubbles_path: Option<String> = None;
     let mut adjudicate_fs_path: Option<String> = None;
@@ -4904,7 +6287,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         match flag {
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--strand both|plus|minus] [--min-ka 0.0] [--min-len 0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]"
+                    "Usage: squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--strand both|plus|minus] [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]"
                 );
                 return Ok(());
             }
@@ -4934,6 +6317,11 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("Invalid --min-len: {e}"))?
             }
+            "--relative-ka-frac" => {
+                opts.relative_ka_frac = next_val(&mut i)?
+                    .parse()
+                    .map_err(|e| format!("Invalid --relative-ka-frac: {e}"))?
+            }
             "--min-mdl" => {
                 opts.min_mdl = next_val(&mut i)?
                     .parse()
@@ -4961,9 +6349,33 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
             }
             "--self-anchor" => self_anchor_path = Some(next_val(&mut i)?.to_string()),
             "--contam-db" => contam_db_path = Some(next_val(&mut i)?.to_string()),
+            "--allow-contam-species" => {
+                for tok in next_val(&mut i)?.split(',') {
+                    let t = tok.trim();
+                    if !t.is_empty() {
+                        allow_contam_species.insert(t.to_string());
+                    }
+                }
+            }
+            "--clade-presence-tsv" => clade_presence_path = Some(next_val(&mut i)?.to_string()),
+            "--clade-presence-min" => {
+                clade_min_explicit = Some(
+                    next_val(&mut i)?
+                        .parse()
+                        .map_err(|e| format!("Invalid --clade-presence-min: {e}"))?,
+                );
+            }
+            "--phylo-place" => phylo_place_path = Some(next_val(&mut i)?.to_string()),
+            "--expected-order" => expected_order = Some(next_val(&mut i)?.to_string()),
+            "--expected-species" => expected_species = Some(next_val(&mut i)?.to_string()),
+            "--taxonomy" => taxonomy_path = Some(next_val(&mut i)?.to_string()),
+            "--phylo-tree" => {
+                let _ = next_val(&mut i)?;
+            }
             "--splice-targets" => splice_targets_path = Some(next_val(&mut i)?.to_string()),
             "--out-patched" => out_patched_path = Some(next_val(&mut i)?.to_string()),
             "--merge-all-contigs" => merge_all_contigs = true,
+            "--allow-one-sided-internal" => allow_one_sided_internal = true,
             "--adjudicate-bubbles" => adjudicate_bubbles_path = Some(next_val(&mut i)?.to_string()),
             "--out-bubbles" => out_bubbles_path = Some(next_val(&mut i)?.to_string()),
             "--adjudicate-frameshifts" => adjudicate_fs_path = Some(next_val(&mut i)?.to_string()),
@@ -5061,7 +6473,42 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
     } else {
         Vec::new()
     };
-    let aux = SearchAuxDbs::from_raw_fastas(&self_seqs, &contam_seqs, eff_is_protein);
+    let mut aux = SearchAuxDbs::from_raw_fastas(&self_seqs, &contam_seqs, eff_is_protein);
+    aux.allow_contam_species = allow_contam_species;
+    if let Some(ref cp_tsv) = clade_presence_path {
+        let s = fs::read_to_string(cp_tsv).map_err(|e| format!("Failed reading '{cp_tsv}': {e}"))?;
+        aux.clade_presence = parse_clade_presence_tsv_str(&s)?;
+        opts.clade_presence_min = clade_min_explicit.unwrap_or(1);
+    } else if let Some(cm) = clade_min_explicit {
+        opts.clade_presence_min = cm;
+    }
+
+    let phylo_tax_map: HashMap<String, String> = if let Some(ref tp) = taxonomy_path {
+        let s = fs::read_to_string(tp).map_err(|e| format!("Failed reading '{tp}': {e}"))?;
+        parse_taxonomy_tsv_str(&s)?
+    } else {
+        HashMap::new()
+    };
+    let phylo_eff_order: Option<String> = expected_order.or_else(|| {
+        expected_species
+            .as_deref()
+            .and_then(|sp| phylo_tax_map.get(sp).cloned())
+    });
+    let phylo_by_gene: HashMap<String, Vec<(String, Vec<u8>)>> = if let Some(ref pp) =
+        phylo_place_path
+    {
+        if phylo_eff_order.is_none() || phylo_tax_map.is_empty() {
+            return Err(
+                "--phylo-place requires --expected-order (or --expected-species) and --taxonomy"
+                    .to_string(),
+            );
+        }
+        let s = fs::read_to_string(pp).map_err(|e| format!("Failed reading '{pp}': {e}"))?;
+        let raw_p = parse_sequences_str(&s).0;
+        parse_pan_species_cds_fa(&raw_p, &phylo_tax_map, eff_is_protein)
+    } else {
+        HashMap::new()
+    };
 
     let bubble_specs: Vec<HorizonBubbleSpec> = if let Some(ref bp) = adjudicate_bubbles_path {
         let s = fs::read_to_string(bp).map_err(|e| format!("Failed reading '{bp}': {e}"))?;
@@ -5101,10 +6548,14 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
     let min_ka = opts.min_ka;
     let min_len = opts.min_len;
     let min_margin = opts.min_margin;
+    let relative_ka_frac = opts.relative_ka_frac;
     let ctx = SearchContext::new(&index, opts, &aux);
 
-    let need_post_pass =
-        splice_targets_path.is_some() || !bubble_specs.is_empty() || !fs_specs.is_empty();
+    let filter_post_pass = phylo_place_path.is_some() || relative_ka_frac > 0.0;
+    let need_post_pass = splice_targets_path.is_some()
+        || !bubble_specs.is_empty()
+        || !fs_specs.is_empty()
+        || filter_post_pass;
 
     let mut tsv_writer: Option<BufWriter<Box<dyn Write>>> = if !need_post_pass {
         match out_tsv.as_deref() {
@@ -5146,69 +6597,129 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         None
     };
 
-    let stdin_handle;
-    let file_handle;
-    let buf_read: Box<dyn BufRead> = if qp == "-" {
-        stdin_handle = io::stdin();
-        Box::new(BufReader::with_capacity(1 << 20, stdin_handle.lock()))
-    } else {
-        file_handle =
-            File::open(&qp).map_err(|e| format!("Failed opening query FASTA '{qp}': {e}"))?;
-        Box::new(BufReader::with_capacity(1 << 20, file_handle))
-    };
-
-    let mut stream = StreamingFastaBatchReader::new(buf_read, min_ka, min_len, eff_is_protein);
+    let qp_ref = &qp;
     let mut total_queries = 0usize;
     let mut total_hits = 0usize;
     let mut retained_hits: Vec<SearchHitRecord> = Vec::new();
 
-    loop {
-        let batch = stream.next_batch(batch_size)?;
-        if batch.is_empty() {
-            break;
-        }
-        total_queries += batch.len();
-        let hits = ctx.search_batch(&batch);
-        total_hits += hits.len();
+    let mut seen_kas: Vec<f32> = Vec::new();
 
-        if let Some(ref mut ow) = orf_writer {
-            for h in &hits {
-                if h.tier.is_clean_rescue() && h.orf.internal_stops == 0 {
-                    if let Some(rec) = h.to_orf_fasta_record() {
-                        ow.write_all(rec.as_bytes())
-                            .map_err(|e| format!("Failed writing ORF FASTA: {e}"))?;
+    std::thread::scope(|scope| -> Result<(), String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<QueryRecord>, String>>(2);
+        let reader_handle = scope.spawn(move || {
+            let (buf_read, mut child_opt) = match open_fasta_stream_reader(qp_ref) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            };
+            let mut stream =
+                StreamingFastaBatchReader::new(buf_read, min_ka, min_len, eff_is_protein);
+            loop {
+                match stream.next_batch(batch_size) {
+                    Ok(batch) if batch.is_empty() => break,
+                    Ok(batch) => {
+                        if tx.send(Ok(batch)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+            if let Some(ref mut child) = child_opt {
+                let _ = child.wait();
+            }
+        });
+
+        for msg in rx {
+            let batch = msg?;
+            total_queries += batch.len();
+            if relative_ka_frac > 0.0 {
+                for q in &batch {
+                    if let Some(ka) = q.ka {
+                        seen_kas.push(ka as f32);
+                    }
+                }
+            }
+            let hits = ctx.search_batch(&batch);
+            total_hits += hits.len();
+
+            if !filter_post_pass {
+                if let Some(ref mut ow) = orf_writer {
+                    for h in &hits {
+                        if h.tier.is_clean_rescue() && h.orf.internal_stops == 0 {
+                            if let Some(rec) = h.to_orf_fasta_record() {
+                                ow.write_all(rec.as_bytes())
+                                    .map_err(|e| format!("Failed writing ORF FASTA: {e}"))?;
+                            }
+                        }
+                    }
+                }
+            }
+            if need_post_pass {
+                retained_hits.extend(hits);
+            } else {
+                if let Some(ref mut tw) = tsv_writer {
+                    for h in &hits {
+                        writeln!(tw, "{}", h.to_tsv_line())
+                            .map_err(|e| format!("Failed writing TSV: {e}"))?;
+                    }
+                }
+                if let Some(ref mut jw) = jsonl_writer {
+                    for h in &hits {
+                        let s = serde_json::to_string(h)
+                            .map_err(|e| format!("JSON serialize error: {e}"))?;
+                        writeln!(jw, "{s}").map_err(|e| format!("Failed writing JSONL: {e}"))?;
                     }
                 }
             }
         }
-        if need_post_pass {
-            retained_hits.extend(hits);
-        } else {
-            if let Some(ref mut tw) = tsv_writer {
-                for h in &hits {
-                    writeln!(tw, "{}", h.to_tsv_line())
-                        .map_err(|e| format!("Failed writing TSV: {e}"))?;
-                }
+        if reader_handle.join().is_err() {
+            return Err("Reader thread panicked during FASTA streaming".to_string());
+        }
+        Ok(())
+    })?;
+
+    let mut post_patch_s = 0.0f64;
+    if need_post_pass {
+        // Gate 5: Run-relative expression filter on Tier 1B `RescuedGuideOnly` hits
+        apply_relative_ka_filter(&mut retained_hits, &seen_kas, relative_ka_frac);
+
+        // Gate 4: Gap-excluded multi-order phylogenetic placement on surviving Tier 1B `RescuedGuideOnly` hits
+        if !phylo_by_gene.is_empty() {
+            if let Some(ref exp_ord) = phylo_eff_order {
+                apply_phylo_place_filter(&mut retained_hits, &phylo_by_gene, &phylo_tax_map, exp_ord);
             }
-            if let Some(ref mut jw) = jsonl_writer {
-                for h in &hits {
-                    let s = serde_json::to_string(h)
-                        .map_err(|e| format!("JSON serialize error: {e}"))?;
-                    writeln!(jw, "{s}").map_err(|e| format!("Failed writing JSONL: {e}"))?;
+        }
+
+        if filter_post_pass {
+            if let Some(ref mut ow) = orf_writer {
+                for h in &retained_hits {
+                    if h.tier.is_clean_rescue() && h.orf.internal_stops == 0 {
+                        if let Some(rec) = h.to_orf_fasta_record() {
+                            ow.write_all(rec.as_bytes())
+                                .map_err(|e| format!("Failed writing ORF FASTA: {e}"))?;
+                        }
+                    }
                 }
             }
         }
-    }
 
-    if need_post_pass {
         if !defective_seqs.is_empty() {
-            let patched = apply_patches_to_targets_opts(
+            let t_patch = std::time::Instant::now();
+            let patched = apply_patches_to_targets_full(
                 &defective_seqs,
                 &mut retained_hits,
                 min_margin,
                 &ctx.gc,
                 merge_all_contigs,
+                allow_one_sided_internal,
             );
+            post_patch_s = t_patch.elapsed().as_secs_f64();
             if let Some(ref pp) = out_patched_path {
                 let f = File::create(pp).map_err(|e| format!("Failed creating '{pp}': {e}"))?;
                 let mut pw = BufWriter::with_capacity(262_144, f);
@@ -5355,16 +6866,20 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
     if ctx.perf.enabled {
         use std::sync::atomic::Ordering::Relaxed;
         eprintln!(
-            "[squint perf] q_with_chains={} (codon_fast={} hybrid_fall={}) | phase_a_evals={} | phase_b_evals={} | stage1={:.2}s | phase_a={:.2}s | phase_b={:.2}s | orf_extract={:.2}s (sum CPU across threads)",
+            "[squint perf] q_with_chains={} (codon_fast={} hybrid_fall={}) | phase_a_evals={} | phase_b_evals={} | self_anchor=(fast:{} dp:{}) | stage1={:.2}s | phase_a={:.2}s | phase_b={:.2}s | orf_extract={:.2}s | self_anchor={:.2}s | post_patch={:.2}s (sum CPU across threads)",
             ctx.perf.queries_with_chains.load(Relaxed),
             ctx.perf.codon_fast_q.load(Relaxed),
             ctx.perf.hybrid_fall_q.load(Relaxed),
             ctx.perf.phase_a_evals.load(Relaxed),
             ctx.perf.phase_b_evals.load(Relaxed),
+            ctx.perf.self_anchor_fast.load(Relaxed),
+            ctx.perf.self_anchor_dp.load(Relaxed),
             ctx.perf.stage1_us.load(Relaxed) as f64 / 1e6,
             ctx.perf.phase_a_us.load(Relaxed) as f64 / 1e6,
             ctx.perf.phase_b_us.load(Relaxed) as f64 / 1e6,
             ctx.perf.orf_us.load(Relaxed) as f64 / 1e6,
+            ctx.perf.self_anchor_us.load(Relaxed) as f64 / 1e6,
+            post_patch_s,
         );
     }
     eprintln!(
@@ -6440,5 +7955,719 @@ mod tests {
         })[0];
         assert_eq!(h_std.orf.internal_stops, 4);
         assert_eq!(h_std.tier, RescueTier::InternalStopRejected);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 12: `verify_self_anchor` Gapless Fast Path vs Indel/Paralog DP Fallback
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_verify_self_anchor_gapless_fastpath_vs_indel_fallback() {
+        let gc = GeneticCode::standard();
+        let cds = make_synthetic_cds(12_221, 180, true); // 540 bp
+
+        // (a) 100% identical + 1%-SNP clean hit -> takes gapless fast path
+        let (info_exact, had60_exact, used_fast_exact) =
+            verify_self_anchor_inner(&cds, &cds, &gc);
+        assert!(had60_exact);
+        assert!(used_fast_exact);
+        assert_eq!(info_exact.compared_nt, 540);
+        assert_eq!(info_exact.n_bases_filled, 0);
+        assert!((info_exact.identity.unwrap() - 1.0).abs() < 1e-12);
+
+        let mut cds_snp = cds.clone();
+        cds_snp[120] = if cds_snp[120] == b'A' { b'G' } else { b'A' };
+        cds_snp[360] = if cds_snp[360] == b'C' { b'T' } else { b'C' };
+        let (info_snp, had60_snp, used_fast_snp) =
+            verify_self_anchor_inner(&cds_snp, &cds, &gc);
+        assert!(had60_snp);
+        assert!(used_fast_snp);
+        assert_eq!(info_snp.compared_nt, 540);
+        assert!(info_snp.identity.unwrap() > 0.99);
+
+        // (b) Length-preserving N-gap bridging -> takes gapless fast path with exact `n_bases_filled`
+        let mut self_ngap_eq = cds.clone();
+        for p in 180..270 {
+            self_ngap_eq[p] = b'N';
+        }
+        let (info_ngap, had60_ngap, used_fast_ngap) =
+            verify_self_anchor_inner(&cds, &self_ngap_eq, &gc);
+        assert!(had60_ngap);
+        assert!(used_fast_ngap);
+        assert_eq!(info_ngap.compared_nt, 450);
+        assert_eq!(info_ngap.n_bases_filled, 90);
+        assert!((info_ngap.identity.unwrap() - 1.0).abs() < 1e-12);
+
+        // (c) 1-bp deletion frameshift OR wrong-size 30-bp N-gap -> falls back to full DNA DP!
+        let mut self_fs = cds[..250].to_vec();
+        self_fs.extend_from_slice(&cds[251..]);
+        let (info_fs, had60_fs, used_fast_fs) = verify_self_anchor_inner(&cds, &self_fs, &gc);
+        assert!(had60_fs);
+        assert!(!used_fast_fs);
+        assert!(info_fs.compared_nt >= 500, "compared={}", info_fs.compared_nt);
+        assert!(info_fs.identity.unwrap() > 0.99);
+
+        let mut self_ngap_short = cds[..180].to_vec();
+        self_ngap_short.extend_from_slice(&vec![b'N'; 60]); // 60 N replacing 90 bp!
+        self_ngap_short.extend_from_slice(&cds[270..]);
+        let (info_short_n, had60_sn, used_fast_sn) =
+            verify_self_anchor_inner(&cds, &self_ngap_short, &gc);
+        assert!(had60_sn);
+        assert!(!used_fast_sn);
+        assert!(info_short_n.compared_nt >= 420);
+        assert!(info_short_n.identity.unwrap() > 0.98);
+        assert!(info_short_n.n_bases_filled >= 55);
+
+        // (d) Diverged paralog (~92% identity) -> falls back to DNA DP and yields < 0.97 identity
+        let mut paralog = cds.clone();
+        for c in (3..177).step_by(4) {
+            let alt = flip_synonymous_codon(&paralog[3 * c..3 * c + 3], &gc);
+            paralog[3 * c..3 * c + 3].copy_from_slice(&alt);
+        }
+        let (info_para, had60_para, used_fast_para) =
+            verify_self_anchor_inner(&paralog, &cds, &gc);
+        assert!(had60_para);
+        assert!(!used_fast_para);
+        assert!(info_para.identity.unwrap() < 0.97);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 13: Empty Absent-CDS (`""`) Target Emits `ADDED_ABSENT_CDS` Cleanly
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_apply_patches_empty_absent_cds() {
+        let gc = GeneticCode::standard();
+        let orf = make_synthetic_cds(13_331, 140, true); // 420 bp
+        let mut hits = vec![SearchHitRecord {
+            query_id: "contig_mxra5".to_string(),
+            query_len_nt: orf.len(),
+            ka: Some(35.0),
+            strand: '+',
+            target_id: "MXRA5".to_string(),
+            target_len_nt: orf.len(),
+            q_window: [0, orf.len()],
+            t_span: [0, orf.len()],
+            mdl_gain_nats: 250.0,
+            homology_posterior: 1.0,
+            runner_up: None,
+            mdl_margin_nats: 60.0,
+            ortho_q: 60,
+            est_t_primary: 0.04,
+            est_t_syn: Some(0.05),
+            orf: OrfExtractionInfo {
+                start_nt: 0,
+                end_nt: orf.len(),
+                len_nt: orf.len(),
+                internal_stops: 0,
+                seq_nt: String::from_utf8(orf.clone()).unwrap(),
+            },
+            frameshifts: Vec::new(),
+            self_anchor: SelfAnchorInfo {
+                compared_nt: 0,
+                identity: None,
+                n_bases_filled: orf.len(),
+                est_t_primary: None,
+                frameshift_verdict: None,
+            },
+            contam_check: ContamCheckInfo {
+                tested: false,
+                contam_id: None,
+                contam_mdl_nats: None,
+                contam_est_t_primary: None,
+            },
+            phylo_check: None,
+            tier: RescueTier::RescuedGuideOnly,
+            patch_action: None,
+        }];
+        let patched = apply_patches_to_targets_opts(
+            &[RawSeq {
+                id: "MXRA5".to_string(),
+                raw_bytes: Vec::new(),
+            }],
+            &mut hits,
+            10.0,
+            &gc,
+            false,
+        );
+        assert_eq!(patched.len(), 1);
+        assert_eq!(patched[0].action, PatchAction::AddedAbsentCds);
+        assert_eq!(patched[0].orig_non_n, 0);
+        assert_eq!(patched[0].patched_non_n, orf.len());
+        assert_eq!(hits[0].patch_action.as_deref(), Some("ADDED_ABSENT_CDS"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 14: Terminal 5' N-Run Preserves Remaining Ns (`FKBP4__HLmarMat1`)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_terminal_5p_partial_preserves_remaining_ns() {
+        let gc = GeneticCode::standard();
+        let true_cds = make_synthetic_cds(14_001, 459, true); // 1377 bp
+        assert_eq!(true_cds.len(), 1377);
+        // 1014 leading Ns followed by 363 trailing non-N nucleotides
+        let mut defective = vec![b'N'; 1014];
+        defective.extend_from_slice(&true_cds[1014..]);
+        assert_eq!(defective.len(), 1377);
+
+        // Partial contig covers 57 nt upstream of 1014 plus the 363 trailing nt (420 bp total)
+        let partial_5p = true_cds[1014 - 57..].to_vec();
+        assert_eq!(partial_5p.len(), 420);
+
+        let patch = splice_orf_into_defective_cds(
+            "FKBP4__HLmarMat1",
+            &defective,
+            &partial_5p,
+            Some("contig_5p_partial"),
+            &gc,
+        );
+        assert_eq!(patch.action, PatchAction::SplicedNgapInplace);
+        assert_eq!(patch.orig_len_nt, 1377);
+        assert_eq!(patch.patched_len_nt, 1377);
+        assert_eq!(patch.orig_non_n, 363);
+        assert_eq!(patch.patched_non_n, 420);
+        let p_bytes = patch.patched_seq.as_bytes();
+        assert!(p_bytes[..957].iter().all(|&b| b == b'N'));
+        assert_eq!(&p_bytes[957..], &true_cds[957..]);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 15: Terminal 3' N-Run Preserves Remaining Ns (`FKBP4__HLneoLep1`)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_terminal_3p_partial_preserves_remaining_ns() {
+        let gc = GeneticCode::standard();
+        let true_cds = make_synthetic_cds(15_001, 458, true); // 1374 bp
+        assert_eq!(true_cds.len(), 1374);
+        // 669 leading non-N nucleotides + 705 trailing Ns
+        let mut defective = true_cds[..669].to_vec();
+        defective.extend_from_slice(&vec![b'N'; 705]);
+        assert_eq!(defective.len(), 1374);
+
+        // Partial contig extends +390 nt into the 3' N-run (overlapping 273 nt of left flank = 663 bp total)
+        let partial_3p = true_cds[669 - 273..669 + 390].to_vec();
+        assert_eq!(partial_3p.len(), 663);
+
+        let patch = splice_orf_into_defective_cds(
+            "FKBP4__HLneoLep1",
+            &defective,
+            &partial_3p,
+            Some("contig_3p_partial"),
+            &gc,
+        );
+        assert_eq!(patch.action, PatchAction::SplicedNgapInplace);
+        assert_eq!(patch.orig_len_nt, 1374);
+        assert_eq!(patch.patched_len_nt, 1374);
+        assert_eq!(patch.orig_non_n, 669);
+        assert_eq!(patch.patched_non_n, 669 + 390);
+        let p_bytes = patch.patched_seq.as_bytes();
+        assert_eq!(&p_bytes[..669 + 390], &true_cds[..669 + 390]);
+        assert!(p_bytes[669 + 390..].iter().all(|&b| b == b'N'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 16: `--merge-all-contigs` Tiles Both 5' and 3' Partials Without Shrinkage
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_merge_all_contigs_tiles_5p_and_3p_without_truncation() {
+        let gc = GeneticCode::standard();
+        let true_cds = make_synthetic_cds(16_001, 300, true); // 900 bp
+        // 150 leading Ns + 300 middle ACGT + 150 trailing Ns (+ keep 300..750 ACGT = 900 bp)
+        let mut defective = vec![b'N'; 150];
+        defective.extend_from_slice(&true_cds[150..750]);
+        defective.extend_from_slice(&vec![b'N'; 150]);
+        assert_eq!(defective.len(), 900);
+
+        let mk_hit = |qid: &str, seg: &[u8]| SearchHitRecord {
+            query_id: qid.to_string(),
+            query_len_nt: seg.len(),
+            ka: Some(30.0),
+            strand: '+',
+            target_id: "TILE_GENE".to_string(),
+            target_len_nt: true_cds.len(),
+            q_window: [0, seg.len()],
+            t_span: [0, seg.len()],
+            mdl_gain_nats: 220.0,
+            homology_posterior: 1.0,
+            runner_up: None,
+            mdl_margin_nats: 50.0,
+            ortho_q: 60,
+            est_t_primary: 0.01,
+            est_t_syn: Some(0.01),
+            orf: OrfExtractionInfo {
+                start_nt: 0,
+                end_nt: seg.len(),
+                len_nt: seg.len(),
+                internal_stops: 0,
+                seq_nt: String::from_utf8(seg.to_vec()).unwrap(),
+            },
+            frameshifts: Vec::new(),
+            self_anchor: SelfAnchorInfo {
+                compared_nt: 150,
+                identity: Some(1.0),
+                n_bases_filled: 90,
+                est_t_primary: Some(0.002),
+                frameshift_verdict: None,
+            },
+            contam_check: ContamCheckInfo {
+                tested: false,
+                contam_id: None,
+                contam_mdl_nats: None,
+                contam_est_t_primary: None,
+            },
+            phylo_check: None,
+            tier: RescueTier::RescuedAnchored,
+            patch_action: None,
+        };
+        // Contig 1 fills 90 nt into 5' pad; Contig 2 fills 90 nt into 3' pad
+        let mut hits = vec![
+            mk_hit("c_5p", &true_cds[60..360]),
+            mk_hit("c_3p", &true_cds[540..840]),
+        ];
+        let patched = apply_patches_to_targets_full(
+            &[RawSeq {
+                id: "TILE_GENE".to_string(),
+                raw_bytes: defective,
+            }],
+            &mut hits,
+            10.0,
+            &gc,
+            true,
+            false,
+        );
+        assert_eq!(patched[0].orig_len_nt, 900);
+        assert_eq!(patched[0].patched_len_nt, 900);
+        assert_eq!(patched[0].orig_non_n, 600);
+        assert_eq!(patched[0].patched_non_n, 780);
+        let p_bytes = patched[0].patched_seq.as_bytes();
+        assert!(p_bytes[..60].iter().all(|&b| b == b'N'));
+        assert_eq!(&p_bytes[60..840], &true_cds[60..840]);
+        assert!(p_bytes[840..].iter().all(|&b| b == b'N'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 17: One-Sided Internal Fill Rejects Tandem Collagen-Like Repeat Drift
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_one_sided_internal_rejects_tandem_repeat() {
+        let gc = GeneticCode::standard();
+        let mut target = make_synthetic_cds(17_001, 100, false); // 300 bp non-repeat 5' prefix
+        // 30 copies of (GGT CCT CCA) = 270 bp Gly-Pro-Pro collagen repeat + 150 bp unique 3' suffix
+        for _ in 0..30 {
+            target.extend_from_slice(b"GGTCCTCCA");
+        }
+        target.extend_from_slice(&make_synthetic_cds(17_002, 50, true));
+        assert_eq!(target.len(), 720);
+
+        // Mask internal 180-bp repeat block [330..510]
+        let mut defective = target.clone();
+        for p in 330..510 {
+            defective[p] = b'N';
+        }
+        // Contig overlaps only left side [240..420] with a shifted/corrupted repeat tail
+        let mut shifted_contig = target[240..330].to_vec();
+        for _ in 0..10 {
+            shifted_contig.extend_from_slice(b"GGTCCACCA"); // mismatched tandem repeat unit
+        }
+
+        // Rejected under default (`allow_one_sided_internal = false`)
+        let patch_def = splice_orf_into_defective_cds_opts(
+            "COL26A1_LIKE",
+            &defective,
+            &shifted_contig,
+            Some("c_col"),
+            &gc,
+            false,
+        );
+        assert_eq!(patch_def.action, PatchAction::SkippedNoGain);
+
+        // ALSO rejected when hardened `allow_one_sided_internal = true`!
+        let patch_hard = splice_orf_into_defective_cds_opts(
+            "COL26A1_LIKE",
+            &defective,
+            &shifted_contig,
+            Some("c_col"),
+            &gc,
+            true,
+        );
+        assert_eq!(patch_hard.action, PatchAction::SkippedNoGain);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 18: `--contam-db` Rejects Outgroup-Guide == Contaminant (`YY1AP1__HLeleMax2`)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_contam_db_rejects_when_guide_equals_contaminant() {
+        let hg38_cds = make_synthetic_cds(18_001, 200, true); // 600 bp human-specific gene
+        let idx = SquintIndex::build(
+            &[RawSeq {
+                id: "YY1AP1__HLeleMax2".to_string(),
+                raw_bytes: hg38_cds.clone(),
+            }],
+            IndexOptions::default(),
+        );
+        let aux = SearchAuxDbs::from_raw_fastas(
+            &[], // absent in HLeleMax2 self genomic projection
+            &[RawSeq {
+                id: "YY1AP1__HLeleMax2::hg38".to_string(),
+                raw_bytes: hg38_cds.clone(),
+            }],
+            false,
+        );
+        let ctx = SearchContext::new(&idx, SearchOptions::default(), &aux);
+        let hits = ctx.search_one_query(&QueryRecord {
+            id: "human_leak_read".to_string(),
+            ka: Some(40.0),
+            raw_bytes: hg38_cds.clone(),
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tier, RescueTier::ContamRejected);
+
+        // When explicitly allowed for hominid targets (`allow_contam_species = {"hg38"}`), it stays rescued!
+        let mut aux_human = aux;
+        aux_human.allow_contam_species.insert("hg38".to_string());
+        let ctx_human = SearchContext::new(&idx, SearchOptions::default(), &aux_human);
+        let hits_h = ctx_human.search_one_query(&QueryRecord {
+            id: "genuine_human_read".to_string(),
+            ka: Some(40.0),
+            raw_bytes: hg38_cds,
+        });
+        assert_eq!(hits_h.len(), 1);
+        assert_eq!(hits_h[0].tier, RescueTier::RescuedGuideOnly);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 19: `--clade-presence-min` Rejects Unanchored Absent Gene, Keeps Anchored
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_clade_presence_min_rejects_clade_absent_guide_only() {
+        let gene_cds = make_synthetic_cds(19_001, 180, true); // 540 bp
+        let idx = SquintIndex::build(
+            &[RawSeq {
+                id: "PRIMATE_ONLY".to_string(),
+                raw_bytes: gene_cds.clone(),
+            }],
+            IndexOptions::default(),
+        );
+
+        let cp_map = parse_clade_presence_tsv_str(
+            "logical_gene_id\tintact_in_order\tintact_in_clade\nPRIMATE_ONLY\t0\t0\n",
+        )
+        .unwrap();
+
+        // Unanchored (`self_anchors` empty): rejected as `CladeAbsentRejected`
+        let mut aux_unanchored = SearchAuxDbs::empty();
+        aux_unanchored.clade_presence = cp_map.clone();
+        let ctx_un = SearchContext::new(
+            &idx,
+            SearchOptions {
+                clade_presence_min: 1,
+                ..SearchOptions::default()
+            },
+            &aux_unanchored,
+        );
+        let hits_un = ctx_un.search_one_query(&QueryRecord {
+            id: "q_unanchored".to_string(),
+            ka: Some(25.0),
+            raw_bytes: gene_cds.clone(),
+        });
+        assert_eq!(hits_un.len(), 1);
+        assert_eq!(hits_un[0].tier, RescueTier::CladeAbsentRejected);
+
+        // Anchored (`self_anchors` has 50% intact fragment): exempt and stays `RescuedAnchored`!
+        let mut self_frag = gene_cds[..270].to_vec();
+        self_frag.extend_from_slice(&vec![b'N'; 270]);
+        let mut aux_anch = SearchAuxDbs::from_raw_fastas(
+            &[RawSeq {
+                id: "PRIMATE_ONLY".to_string(),
+                raw_bytes: self_frag,
+            }],
+            &[],
+            false,
+        );
+        aux_anch.clade_presence = cp_map;
+        let ctx_an = SearchContext::new(
+            &idx,
+            SearchOptions {
+                clade_presence_min: 1,
+                ..SearchOptions::default()
+            },
+            &aux_anch,
+        );
+        let hits_an = ctx_an.search_one_query(&QueryRecord {
+            id: "q_anchored".to_string(),
+            ka: Some(25.0),
+            raw_bytes: gene_cds,
+        });
+        assert_eq!(hits_an.len(), 1);
+        assert_eq!(hits_an[0].tier, RescueTier::RescuedAnchored);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 20: Gate 1 `squint fingerprint` Two-Index Winner & Target Sentinels
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_fingerprint_two_index_verdicts_and_target_sentinels() {
+        let gc = GeneticCode::standard();
+        let camel_s1 = make_synthetic_cds(20_001, 150, true); // 450 bp native alpaca-like sentinel
+        // Diverged Cetacean/Pig panel sentinels (~92% nt from camel_s1)
+        let mut cetacean_s1 = camel_s1.clone();
+        for c in (2..148).step_by(4) {
+            let alt = flip_synonymous_codon(&cetacean_s1[3 * c..3 * c + 3], &gc);
+            cetacean_s1[3 * c..3 * c + 3].copy_from_slice(&alt);
+        }
+        let pig_s2 = make_synthetic_cds(20_002, 150, true); // foreign Laurasiatheria contam
+
+        let mut main_idx = SquintIndex::build(
+            &[
+                RawSeq {
+                    id: "SENT1::HLturTru5".to_string(),
+                    raw_bytes: cetacean_s1,
+                },
+                RawSeq {
+                    id: "SENT2::susScr11".to_string(),
+                    raw_bytes: pig_s2.clone(),
+                },
+            ],
+            IndexOptions {
+                mode: SeqMode::Hybrid,
+                seed_mode: SeedMode::Nt,
+                ..IndexOptions::default()
+            },
+        );
+        for t in &mut main_idx.targets {
+            t.logical_gene_id = t.target_id.clone();
+        }
+        let mut target_idx = SquintIndex::build(
+            &[RawSeq {
+                id: "SENT1::HLvicPac4".to_string(),
+                raw_bytes: camel_s1.clone(),
+            }],
+            main_idx.opts.clone(),
+        );
+        for t in &mut target_idx.targets {
+            t.logical_gene_id = t.target_id.clone();
+        }
+
+        let tax_map = parse_taxonomy_tsv_str(
+            "asm\torder\nHLvicPac4\tArtiodactyla\nHLturTru5\tCetacea\nsusScr11\tSuiformes\n",
+        )
+        .unwrap();
+        let s_opts = SearchOptions {
+            mode: Some(SeqMode::Hybrid),
+            seed_mode: SeedMode::Nt,
+            min_ka: 5.0,
+            min_len: 120,
+            min_mdl: 25.0,
+            min_margin: 0.0,
+            top_k: 4,
+            ..SearchOptions::default()
+        };
+        let aux = SearchAuxDbs::empty();
+        let main_ctx = SearchContext::new(&main_idx, s_opts.clone(), &aux);
+        let tgt_ctx = SearchContext::new(&target_idx, s_opts, &aux);
+
+        // 1. Clean native read binds strictly to `--target-sentinels` HLvicPac4 -> PASS
+        let q_clean = vec![QueryRecord {
+            id: "alpaca_read_1".to_string(),
+            ka: Some(30.0),
+            raw_bytes: camel_s1.clone(),
+        }];
+        let rep_pass = evaluate_fingerprint_queries(
+            &main_ctx,
+            Some(&tgt_ctx),
+            &q_clean,
+            "HLvicPac4",
+            "Artiodactyla",
+            &tax_map,
+            50.0,
+            10.0,
+            20,
+            0.025,
+            1,
+            1,
+            0.03,
+            0.01,
+        );
+        assert_eq!(rep_pass.verdict, "PASS");
+        assert_eq!(rep_pass.target_tight_hits, 1);
+        assert_eq!(rep_pass.foreign_order_tight_hits, 0);
+
+        // 2. Native + foreign read -> QUARANTINE_CONTAMINATED
+        let q_mix = vec![
+            QueryRecord {
+                id: "alpaca_read_1".to_string(),
+                ka: Some(30.0),
+                raw_bytes: camel_s1,
+            },
+            QueryRecord {
+                id: "pig_contam_read".to_string(),
+                ka: Some(30.0),
+                raw_bytes: pig_s2,
+            },
+        ];
+        let rep_contam = evaluate_fingerprint_queries(
+            &main_ctx,
+            Some(&tgt_ctx),
+            &q_mix,
+            "HLvicPac4",
+            "Artiodactyla",
+            &tax_map,
+            50.0,
+            10.0,
+            20,
+            0.025,
+            1,
+            1,
+            0.03,
+            0.01,
+        );
+        assert_eq!(rep_contam.verdict, "QUARANTINE_CONTAMINATED");
+        assert_eq!(rep_contam.top_foreign_species.as_deref(), Some("susScr11"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 21: Gate 4 `--phylo-place` Rejects Foreign Leak, Preserves Conserved Tie
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_phylo_place_rejects_foreign_and_preserves_ultraconserved_tie() {
+        let gc = GeneticCode::standard();
+        let human_seq = make_synthetic_cds(21_001, 150, true); // 450 bp
+        // In-order elephant homolog (~88% nt)
+        let mut ele_seq = human_seq.clone();
+        for c in (2..148).step_by(3) {
+            let alt = flip_synonymous_codon(&ele_seq[3 * c..3 * c + 3], &gc);
+            ele_seq[3 * c..3 * c + 3].copy_from_slice(&alt);
+        }
+        // Foreign leak hit: matches human_seq 100% while in-order elephant is 88%
+        let ultra_conserved = make_synthetic_cds(21_002, 150, true); // 100% identical across orders
+
+        let mut phylo_by_gene: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
+        phylo_by_gene.insert(
+            "GENE_LEAK".to_string(),
+            vec![
+                ("hg38".to_string(), human_seq.clone()),
+                ("HLloxAfr5A".to_string(), ele_seq),
+            ],
+        );
+        phylo_by_gene.insert(
+            "HISTONE_ULTRA".to_string(),
+            vec![
+                ("hg38".to_string(), ultra_conserved.clone()),
+                ("HLloxAfr5A".to_string(), ultra_conserved.clone()),
+            ],
+        );
+        let tax_map =
+            parse_taxonomy_tsv_str("asm\torder\nhg38\tPrimates\nHLloxAfr5A\tProboscidea\n")
+                .unwrap();
+
+        let mk_rec = |gid: &str, orf: &[u8]| SearchHitRecord {
+            query_id: format!("q_{gid}"),
+            query_len_nt: orf.len(),
+            ka: Some(30.0),
+            strand: '+',
+            target_id: gid.to_string(),
+            target_len_nt: orf.len(),
+            q_window: [0, orf.len()],
+            t_span: [0, orf.len()],
+            mdl_gain_nats: 250.0,
+            homology_posterior: 1.0,
+            runner_up: None,
+            mdl_margin_nats: 60.0,
+            ortho_q: 60,
+            est_t_primary: 0.01,
+            est_t_syn: Some(0.01),
+            orf: OrfExtractionInfo {
+                start_nt: 0,
+                end_nt: orf.len(),
+                len_nt: orf.len(),
+                internal_stops: 0,
+                seq_nt: String::from_utf8(orf.to_vec()).unwrap(),
+            },
+            frameshifts: Vec::new(),
+            self_anchor: SelfAnchorInfo {
+                compared_nt: 0,
+                identity: None,
+                n_bases_filled: orf.len(),
+                est_t_primary: None,
+                frameshift_verdict: None,
+            },
+            contam_check: ContamCheckInfo {
+                tested: false,
+                contam_id: None,
+                contam_mdl_nats: None,
+                contam_est_t_primary: None,
+            },
+            phylo_check: None,
+            tier: RescueTier::RescuedGuideOnly,
+            patch_action: None,
+        };
+        let mut hits = vec![
+            mk_rec("GENE_LEAK", &human_seq),
+            mk_rec("HISTONE_ULTRA", &ultra_conserved),
+        ];
+        apply_phylo_place_filter(&mut hits, &phylo_by_gene, &tax_map, "Proboscidea");
+        assert_eq!(hits[0].tier, RescueTier::PhyloRejected);
+        assert!(hits[0].phylo_check.as_ref().unwrap().placed_foreign);
+        assert_eq!(hits[1].tier, RescueTier::RescuedGuideOnly);
+        assert!(!hits[1].phylo_check.as_ref().unwrap().placed_foreign);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 22: Gate 5 `--relative-ka-frac` Filters Low-Expression Guide-Only Leaks
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_relative_ka_frac_downgrades_low_expression_guide_only() {
+        let orf = make_synthetic_cds(22_001, 100, true);
+        let mk = |gid: &str, ka: f64, tier: RescueTier| SearchHitRecord {
+            query_id: gid.to_string(),
+            query_len_nt: orf.len(),
+            ka: Some(ka),
+            strand: '+',
+            target_id: gid.to_string(),
+            target_len_nt: orf.len(),
+            q_window: [0, orf.len()],
+            t_span: [0, orf.len()],
+            mdl_gain_nats: 200.0,
+            homology_posterior: 1.0,
+            runner_up: None,
+            mdl_margin_nats: 40.0,
+            ortho_q: 60,
+            est_t_primary: 0.02,
+            est_t_syn: Some(0.02),
+            orf: OrfExtractionInfo {
+                start_nt: 0,
+                end_nt: orf.len(),
+                len_nt: orf.len(),
+                internal_stops: 0,
+                seq_nt: String::from_utf8(orf.clone()).unwrap(),
+            },
+            frameshifts: Vec::new(),
+            self_anchor: SelfAnchorInfo {
+                compared_nt: 0,
+                identity: None,
+                n_bases_filled: 0,
+                est_t_primary: None,
+                frameshift_verdict: None,
+            },
+            contam_check: ContamCheckInfo {
+                tested: false,
+                contam_id: None,
+                contam_mdl_nats: None,
+                contam_est_t_primary: None,
+            },
+            phylo_check: None,
+            tier,
+            patch_action: None,
+        };
+        // Median ka = 100.0; floor with frac 0.02 = 2.0
+        let seen_kas = vec![80.0f32, 100.0, 120.0];
+        let mut hits = vec![
+            mk("GUIDE_LOW", 1.2, RescueTier::RescuedGuideOnly),
+            mk("GUIDE_OK", 15.0, RescueTier::RescuedGuideOnly),
+            mk("ANCHORED_LOW", 1.2, RescueTier::RescuedAnchored),
+        ];
+        apply_relative_ka_filter(&mut hits, &seen_kas, 0.02);
+        assert_eq!(hits[0].tier, RescueTier::LowExpressionRejected);
+        assert_eq!(hits[1].tier, RescueTier::RescuedGuideOnly);
+        assert_eq!(hits[2].tier, RescueTier::RescuedAnchored);
     }
 }

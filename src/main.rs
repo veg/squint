@@ -16,7 +16,7 @@ use squint::ancestors::{
 };
 use squint::evaluate_against_reference_msa;
 use squint::multiseq::analyze_unaligned_cohort;
-use squint::search::{run_cli_index, run_cli_search};
+use squint::search::{run_cli_fingerprint, run_cli_index, run_cli_search};
 use squint::storage::{
     inspect_archive_summary, is_hdb_file, read_archive_auto, subset_archive, subset_hdb_file,
     write_flat_fasta_file, write_hdb_file, write_hnex_file, HierarchicalArchive, SubsetSpec,
@@ -24,15 +24,16 @@ use squint::storage::{
 
 fn print_usage() {
     eprintln!(
-        "SQUINT v0.2.0 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
+        "SQUINT v0.2.1 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
            squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]\n  \
-           squint index  <targets.fa|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ 0] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]\n  \
-           squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--strand both|plus|minus] [--min-ka 0.0] [--min-len 0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]\n  \
-           squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]\n  \
-           squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
-           squint subset  <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
-           squint inspect <in.hdb|in.hnex>\n"
+           squint index       <targets.fa|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ 0] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]\n  \
+           squint search      <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--strand both|plus|minus] [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]\n  \
+           squint fingerprint --db <sentinels.sqi|fa> [--target-sentinels <target.fa>] --query <reads.fa|reads.fa.zst|-> --expected-species <ASM> --expected-order <ORDER> [--taxonomy <asm_to_order.tsv>] [-o run_qc.json] [-T threads]\n  \
+           squint ancestors   <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]\n  \
+           squint convert     <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
+           squint subset      <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
+           squint inspect     <in.hdb|in.hnex>\n"
     );
 }
 
@@ -413,6 +414,13 @@ pub(super) fn run_main() {
         "search" => {
             if let Err(e) = run_cli_search(&args[2..]) {
                 eprintln!("[squint search error] {e}");
+                process::exit(1);
+            }
+            return;
+        }
+        "fingerprint" => {
+            if let Err(e) = run_cli_fingerprint(&args[2..]) {
+                eprintln!("[squint fingerprint error] {e}");
                 process::exit(1);
             }
             return;

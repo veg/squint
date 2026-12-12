@@ -1,6 +1,6 @@
 [package]
 name = "squint"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 authors = ["Sergei L. Kosakovsky Pond <spond@temple.edu>"]
 description = "SQUINT: Scale-Quotiented Unaligned-Interval Network Transducer — Non-Circular MDL Multi-Scale Sequence Homology & Provenance Engine"

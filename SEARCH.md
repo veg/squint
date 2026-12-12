@@ -1,6 +1,6 @@
-# SQUINT Search & Streaming Transcript Rescue (`squint index` & `squint search`)
+# SQUINT Search, Run Fingerprinting & Transcript Rescue (`squint index`, `squint search`, `squint fingerprint`)
 
-`squint index` and `squint search` provide native proteome-scale, zero-empirical-matrix homology search, paralog-aware ortholog assignment (`OrthoQ`), coding ORF extraction, defective CDS splicing, frameshift adjudication, and horizon bubble validation over streaming FASTA inputs (`stdin` or files).
+`squint index`, `squint search`, and `squint fingerprint` provide native proteome-scale, zero-empirical-matrix homology search, automated run-level sample QC / contamination screening (`Gate 1`), paralog-aware ortholog assignment (`OrthoQ`), coding ORF extraction, defective CDS splicing, frameshift adjudication, and horizon bubble validation over streaming FASTA inputs (`stdin` or files).
 
 All scoring uses SQUINT's first-principles Markov kernels (`Codon`, `Hybrid`, `Protein`, `Dna`), exact/Kraft-tight Forward–Backward path partitions, and Fixed-Share $M_0$ repeat deflation — with zero `BLOSUM`/`PAM`/`LG08` lookup tables and deterministic byte-for-byte output across thread counts (`-T`).
 
@@ -60,11 +60,14 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> \
   [--mode auto|codon|protein|dna|hybrid] \
   [--seed-mode auto|nt|aa6|both] \
   [--strand both|plus|minus] \
-  [--min-ka 0.0] [--min-len 0] \
+  [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] \
   [--min-mdl 10.0] [--min-margin 10.0] \
   [--max-candidates 4] [--top-k 1] [--flank-bp 180] \
-  [--self-anchor self.fa] [--contam-db contam.fa] \
-  [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs]] \
+  [--self-anchor self.fa] \
+  [--contam-db contam.fa] [--allow-contam-species csv] \
+  [--clade-presence-tsv tsv] [--clade-presence-min N] \
+  [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] \
+  [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] \
   [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] \
   [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] \
   [--mito-tga-trp] [-T threads] [--batch-size 2048]
@@ -80,16 +83,24 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> \
 | `--strand` | `both` | Query strands to search (`both`, `plus`, `minus`). |
 | `--min-ka <float>` | `0.0` | Filter out contigs whose parsed Logan `ka:f:` / `\|ka=` value is below threshold (or missing when $> 0$). |
 | `--min-len <usize>` | `0` | Filter out contigs shorter than `<usize>` sanitized bases/residues during streaming. |
+| `--relative-ka-frac <float>` | `0.0` | Downgrade Tier 1B `rescued_guide_only` hits with `ka < frac * median_run_ka` to `low_expression_rejected` (`Gate 5`). |
 | `--min-mdl <float>` | `10.0` | Minimum positive compression gain $\Delta L$ (nats) required to emit a hit. |
 | `--min-margin <float>` | `10.0` | Minimum paralog separation $\Delta L_{\text{margin}}$ (nats) required for clean rescue & splicing tiers (`paralog_ambiguous` below threshold). |
 | `--max-candidates <usize>` | `4` | Maximum distinct Stage-1 chains evaluated per query (`>= 2` automatically when `--min-margin > 0` so runner-up paralogs compete). |
 | `--top-k <usize>` | `1` | Emit top $K$ distinct winning genes per query. |
 | `--flank-bp <usize>` | `180` | Maximum unseeded flank extension (bp) around Stage-1 anchor bounds when localizing query/target DP windows. |
 | `--self-anchor <fa>` | `none` | Reference genomic CDS sequences for the target assembly to verify self-consistency (`>= 97%` identity when `>= 45` non-`N` bases overlap, or `>= 99%` with `>= 24` compared & `>= 60` N-bases filled). |
-| `--contam-db <fa>` | `none` | Cross-species contaminant database (e.g., `hg38` coding sequences) keyed by `logical_gene_id`; rejects guide-only hits matching contaminant significantly more closely than guide. |
+| `--contam-db <fa>` | `none` | Cross-species contaminant database keyed by `>logical_gene_id::species_label` or `>species_label\|logical_gene_id` matching the exact target `--db` `logical_gene_id` (since `split_logical_gene_id` only strips `::rep`, not `__asm`). Rejects guide-only hits matching a contaminant much more closely than the guide OR where an outgroup guide itself is `>= 98%` identical to the contaminant (`t_contam < 0.015`). |
+| `--allow-contam-species <csv>` | `none` | Comma-separated species labels excluded from `--contam-db` flagging (e.g., `hg38` for genuine human/hominid target rescues). |
+| `--clade-presence-tsv <tsv>` | `none` | Tab-separated `logical_gene_id\tintact_in_order\tintact_in_clade` table; unanchored hits with `intact_in_order < --clade-presence-min` are rejected as `clade_absent_rejected` (`Gate 2`). Anchored hits (`rescued_anchored`) remain exempt. |
+| `--clade-presence-min <usize>` | `1` (with TSV) | Minimum intact in-order assemblies required for unanchored `rescued_guide_only` rescues when `--clade-presence-tsv` is provided. |
+| `--phylo-place <fa>` | `none` | Pan-species ortholog FASTA for gap-excluded evolutionary placement on surviving `rescued_guide_only` hits (`Gate 4`, requires `--expected-order` and `--taxonomy`). Rejects foreign placement as `phylo_rejected` while preserving ultra-conserved cross-order ties. |
+| `--expected-order <str>` | `none` | Expected taxonomic order for `--phylo-place`. |
+| `--taxonomy <tsv>` | `none` | Two-column `assembly\torder` TSV mapping reference species IDs to taxonomic orders. |
 | `--splice-targets <fa>` | `none` | Defective genomic target CDS FASTA to patch (also automatically seeds `--self-anchor` if `--self-anchor` is not separately provided). |
 | `--out-patched <fa>` | `none` | Write patched FASTA preserving input target order and enforcing `len % 3 == 0`, strict non-`N` gain, and non-increasing internal stops. |
 | `--merge-all-contigs` | `false` | Opt in to tiling multiple non-conflicting contigs across residual `N`-gaps on the same gene instead of single-best non-chimeric patching. |
+| `--allow-one-sided-internal` | `false` | Opt in to hardened Pass-2 one-sided partial internal `N`-gap fills (`>= 36` non-`N` flank bases at `>= 98%` id, no competing diagonal within `+-300 bp`, non-repetitive 6-mer complexity & tandem periodicity checks). Disabled by default (`v0.2.1`) to eliminate tandem-repeat drift. |
 | `--adjudicate-bubbles <jsonl>` | `none` | Input JSONL of `HorizonBubbleSpec` loci to adjudicate against hitting ORFs. |
 | `--out-bubbles <jsonl>` | `none` | Output JSONL of `HorizonBubbleAdjudication` records. |
 | `--adjudicate-frameshifts <jsonl>` | `none` | Input JSONL of `FrameshiftLocusSpec` coordinates to adjudicate against `--self-anchor` and expressed query ORFs. |
@@ -97,6 +108,25 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> \
 | `--mito-tga-trp` | `false` | Use vertebrate mitochondrial genetic code (`TGA` = Trp). |
 | `-T, --threads <usize>` | Rayon default | Number of search worker threads (`>= 1`). Outputs remain deterministic regardless of `-T`. |
 | `--batch-size <usize>` | `2048` | Query records buffered per parallel streaming batch. |
+
+---
+
+### `squint fingerprint`
+
+Fast sample-QC & contamination screening (`Gate 1`) combining a pan-order sentinel database (`.sqi` or `.fa`) with optional native `--target-sentinels` via two-index winner-take-all scoring per contig (eliminating clade-spill false positives when the target species lacks a sentinel representative in the pan-order panel).
+
+```text
+squint fingerprint \
+  --db <pan_order_sentinels.sqi|fa> \
+  [--target-sentinels <target_intact_cds.fa>] \
+  --query <reads.fa|reads.fa.zst|-> \
+  --expected-species <TARGET_ASM> \
+  --expected-order <TARGET_ORDER> \
+  [--taxonomy <asm_to_order.tsv>] \
+  [-o run_qc.json] [-T threads]
+```
+
+Emits JSON with `verdict` (`PASS`, `LOW_YIELD`, `QUARANTINE_MISLABELED`, or `QUARANTINE_CONTAMINATED`), `target_tight_hits`, `expected_order_tight_hits`, `foreign_order_tight_hits`, `top_foreign_species`, `contamination_ratio`, `species_tight_counts`, and `order_tight_counts`.
 
 ---
 
@@ -127,8 +157,8 @@ curl -sS --retry 3 https://s3.amazonaws.com/logan-pub/c/SRR10338508/SRR10338508.
   -o search_hits.tsv
 ```
 
-- Pass 1 prioritizes full-ORF replacements (without truncating intact mostly-complete genes) and two-sided N-gap bridges; Pass 2 falls back to coordinate-preserving, tip-trimmed one-sided partial fills into internal `N`-runs.
-- Pass `--merge-all-contigs` if you want multiple partial contigs to tile across separate `N`-gaps on the same target gene.
+- Pass 1 prioritizes full-ORF replacements (without truncating partial defective CDSs unless supplied a complete `ATG..STOP` ORF), two-sided internal `N`-gap bridges, and coordinate/length-preserving terminal `5'`/`3'` `N`-run fills.
+- Pass `--allow-one-sided-internal` only if you want hardened partial internal one-sided `N`-fills enabled (off by default in `v0.2.1`); pass `--merge-all-contigs` to tile multiple non-conflicting partial contigs across remaining `N`-runs on the same gene.
 
 ### 3. Frameshift Artifact vs. Expressed Frameshift Adjudication
 
@@ -183,8 +213,10 @@ query_id	query_len_nt	ka	strand	target_id	target_len_nt	q_start	q_end	t_start	t_
   1. `paralog_ambiguous` (`mdl_margin_nats < min_margin`)
   2. `internal_stop_rejected` (`internal_stops > 0` in coding modes)
   3. `rescued_anchored` / `rescued_rejected_self_mismatch` (when `--self-anchor` overlaps `>= 60` non-`N` bases)
-  4. `contam_rejected` (caught by `--contam-db` on guide-only hits)
-  5. `rescued_guide_only` (when self/contam screens or coding mode are active) or `hit`
+  4. `clade_absent_rejected` (caught by `--clade-presence-tsv` / `--clade-presence-min` on unanchored hits)
+  5. `contam_rejected` (caught by `--contam-db` on guide-only hits)
+  6. Post-pass gates on `rescued_guide_only`: `low_expression_rejected` (`--relative-ka-frac`) and `phylo_rejected` (`--phylo-place`)
+  7. `rescued_guide_only` (when self/contam screens or coding mode are active) or `hit`
 
 ### JSON Lines (`-j hits.jsonl`)
 
@@ -202,9 +234,9 @@ Each line serializes `SearchHitRecord`, including nested objects:
 
 Reproducible harness: [`benchmarks/run_squint_search_benchmark.py`](benchmarks/run_squint_search_benchmark.py) ([`benchmarks/squint_search_benchmark_summary.json`](benchmarks/squint_search_benchmark_summary.json)).
 
-| Benchmark | Dataset & Cohort | Measured Results |
+| Benchmark | Dataset & Cohort | Measured Results (`v0.2.1`) |
 | :--- | :--- | :--- |
-| **Proteome Streaming** | `19,946` `HLvicPac4` guides × `SRR10338508` (`45.52 MB` `.contigs.fa.zst`, `--min-ka 5.0 --min-len 120 -T 4`) | **`29.07 s` wall**, **`876.01 MB` peak RSS**, **`0 B` raw contig disk**, **`35,062` hits** (`2.25 s` index build, `201.73 MB` `.sqi`) |
-| **Pilot-10 Showcase & Skipped Partials** | `9` showcase loci + `5` `SKIPPED_PARTIAL_NO_ANCHOR` regressions against full `19,946`-gene background | **`9/9` showcase** recovered at `ortho_q == 60` (`0` internal stops); **`4/5` skipped partials** spliced (`len % 3 == 0`, `+81` to `+390` non-`N` bp, `0` stops) |
-| **`hg38` 600-Gene Holdout (`pilot10_5runs`)** | `18,317` `HLpanTro7`/`panTro6` guides × `5` Human BodyMap Logan runs (`200` masked exons, `200` `+1/+2` FS, `200` intact controls) | **`64`** masked exons rescued (vs. `52` baseline), **`99.991%`** mean base identity, **`100.0%`** precision (`>= 99%` id), **`100.0%` (`116/116`)** covered FS recall, **`0.0%` (`0/79`)** intact FPR |
-| **`hg38` 600-Gene Holdout (`toga2_tier1_5runs`)** | `18,317` `HLpanTro7`/`panTro6` guides × `5` TOGA2 Tier-1 human Logan runs | **`150`** masked exons rescued (vs. `121` baseline), **`99.50%`** mean base identity, **`98.0%`** precision (`>= 99%` id), **`100.0%` (`159/159`)** covered FS recall, **`0.0%` (`0/143`)** intact FPR |
+| **Proteome Streaming** | `19,946` `HLvicPac4` guides × `SRR10338508` (`45.52 MB` `.contigs.fa.zst`, `--min-ka 5.0 --min-len 120 -T 4`) | **`28.39 s` wall**, **`878.36 MB` peak RSS**, **`0 B` raw contig disk**, **`35,062` hits** (`2.29 s` index build, `201.73 MB` `.sqi`) |
+| **Pilot-10 Showcase & Skipped Partials** | `9` showcase loci + `5` `SKIPPED_PARTIAL_NO_ANCHOR` regressions against full `19,946`-gene background | **`9/9` showcase** recovered & patched at `ortho_q == 60` (`0` internal stops, including `ADDED_ABSENT_CDS` on `MXRA5`/`EIF2S3`); **`4/5` skipped partials** spliced preserving full target length (`len % 3 == 0`, `+81` to `+390` non-`N` bp, `0` stops) |
+| **`hg38` 600-Gene Holdout (`pilot10_5runs`)** | `18,317` `HLpanTro7`/`panTro6` guides × `5` Human BodyMap Logan runs (`200` masked exons, `200` `+1/+2` FS, `200` intact controls, default two-sided bridging) | **`111.52 s` wall** (`6.3x` faster vs `v0.2.0`), **`26`** masked exons bridged (`99.98%` mean identity, **`100.0%`** precision `>= 99%`), **`100.0%` (`116/116`)** covered FS recall, **`0.0%` (`0/79`)** intact FPR |
+| **`hg38` 600-Gene Holdout (`toga2_tier1_5runs`)** | `18,317` `HLpanTro7`/`panTro6` guides × `5` TOGA2 Tier-1 human Logan runs (default two-sided bridging) | **`183.99 s` wall** (`4.5x` faster vs `v0.2.0`), **`126`** masked exons bridged (vs. `121` baseline, **`99.41%`** mean identity, **`97.62%`** precision `>= 99%`), **`100.0%` (`159/159`)** covered FS recall, **`0.0%` (`0/143`)** intact FPR |

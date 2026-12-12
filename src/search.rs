@@ -3569,17 +3569,21 @@ fn splice_orf_into_defective_cds_opts(
 
     // Splice N-runs in-place from right to left so earlier coordinates remain valid
     let mut patched = orig.clone();
+    let mut right_bound = orig.len();
     let mut any_spliced = false;
     for &(ns, ne) in n_runs.iter().rev() {
+        if ne > right_bound || ne > patched.len() {
+            continue;
+        }
         let left_cands: Vec<(usize, usize)> = anchors_nt
             .iter()
             .copied()
-            .filter(|&(ax, _)| ax + step <= ns && ns - ax <= 180)
+            .filter(|&(ax, _)| ax + step <= ns && ns - ax <= 180 && ax <= right_bound)
             .collect();
         let right_cands: Vec<(usize, usize)> = anchors_nt
             .iter()
             .copied()
-            .filter(|&(ax, _)| ax >= ne && ax - ne <= 180)
+            .filter(|&(ax, _)| ax >= ne && ax - ne <= 180 && ax <= right_bound)
             .collect();
 
         let diag_support = |cand: (usize, usize), pool: &[(usize, usize)]| -> usize {
@@ -3628,6 +3632,9 @@ fn splice_orf_into_defective_cds_opts(
                 if rep.contains(&b'N') {
                     continue;
                 }
+                if ax_r > right_bound || ax_r > patched.len() || ax_l > ax_r {
+                    continue;
+                }
                 if orf_span == self_span {
                     // Exact-length bridge: fill ONLY `'N'` bases inside `[ax_l..ax_r]`, preserving extant non-N flanking SNPs!
                     let mut filled = 0usize;
@@ -3639,10 +3646,12 @@ fn splice_orf_into_defective_cds_opts(
                     }
                     if filled >= 9 {
                         any_spliced = true;
+                        right_bound = right_bound.min(ax_l);
                     }
                 } else {
                     // Variable-length exon across a placeholder N-run: splice codon-aligned `[ax_l..ax_r)`
-                    let mut cand = Vec::with_capacity(patched.len() - self_span + orf_span);
+                    let mut cand =
+                        Vec::with_capacity(patched.len().saturating_sub(self_span) + orf_span);
                     cand.extend_from_slice(&patched[..ax_l]);
                     cand.extend_from_slice(rep);
                     cand.extend_from_slice(&patched[ax_r..]);
@@ -3651,12 +3660,16 @@ fn splice_orf_into_defective_cds_opts(
                         if st <= orig_stops {
                             patched = cand;
                             any_spliced = true;
+                            right_bound = right_bound.min(ax_l);
                         }
                     }
                 }
             }
             // Terminal 5' N-run `[0..ne)` with right anchor `(ax_r, ay_r)` — coordinate- & length-preserving!
             (None, Some((ax_r, ay_r))) if ns == 0 && ay_r >= 9 => {
+                if ax_r > right_bound || ax_r > patched.len() {
+                    continue;
+                }
                 let flank_r = ax_r - ne;
                 if ay_r > flank_r {
                     let orf_ne = ay_r - flank_r;
@@ -3692,6 +3705,7 @@ fn splice_orf_into_defective_cds_opts(
                                 {
                                     patched = cand;
                                     any_spliced = true;
+                                    right_bound = 0;
                                 }
                             }
                         } else {
@@ -3720,6 +3734,7 @@ fn splice_orf_into_defective_cds_opts(
                                 {
                                     patched = cand;
                                     any_spliced = true;
+                                    right_bound = 0;
                                 }
                             }
                         }
@@ -3728,15 +3743,21 @@ fn splice_orf_into_defective_cds_opts(
             }
             // Internal N-run `[ns..ne)` with right anchor only: hardened coordinate- & repeat-guarded partial fill
             (None, Some((ax_r, ay_r))) if allow_one_sided_internal && ns > 0 => {
+                if ax_r > right_bound || ax_r > patched.len() {
+                    continue;
+                }
                 let diag = ay_r as isize - ax_r as isize;
                 let has_competing_diag = anchors_nt.iter().any(|&(ox, oy)| {
-                    ox.abs_diff(ax_r) <= 300 && (oy as isize - ox as isize) != diag
+                    ox <= right_bound
+                        && ox.abs_diff(ax_r) <= 300
+                        && (oy as isize - ox as isize) != diag
                 });
                 let flank_r = ax_r - ne;
                 if !has_competing_diag && ay_r > flank_r {
                     let orf_ne = ay_r - flank_r;
                     let (mut cmp, mut eq) = (0usize, 0usize);
-                    let max_flank = (patched.len() - ne).min(orf.len() - orf_ne);
+                    let max_flank = (right_bound.min(patched.len()).saturating_sub(ne))
+                        .min(orf.len().saturating_sub(orf_ne));
                     let mut flank_end = ne;
                     for off in 0..max_flank {
                         let pb = patched[ne + off];
@@ -3777,13 +3798,19 @@ fn splice_orf_into_defective_cds_opts(
                             {
                                 patched = cand;
                                 any_spliced = true;
+                                right_bound = right_bound.min(dst_start);
                             }
                         }
                     }
                 }
             }
             // Terminal 3' N-run `[ns..orig.len())` with left anchor `(ax_l, ay_l)` — coordinate- & length-preserving!
-            (Some((ax_l, ay_l)), None) if ne == orig.len() && orf.len() > ay_l + 9 => {
+            (Some((ax_l, ay_l)), None)
+                if ne == orig.len()
+                    && right_bound == orig.len()
+                    && ns <= patched.len()
+                    && orf.len() > ay_l + 9 =>
+            {
                 let flank_l = ns - ax_l;
                 if orf.len() > ay_l + flank_l {
                     let orf_ns = ay_l + flank_l;
@@ -3797,7 +3824,7 @@ fn splice_orf_into_defective_cds_opts(
                         }
                     }
                     let flank_ok = cmp == 0 || eq * 20 >= cmp * 19;
-                    let tail_n_len = patched.len() - ns;
+                    let tail_n_len = patched.len().saturating_sub(ns);
                     let avail_raw = ((orf.len() - orf_ns) / 3) * 3;
                     if flank_ok && avail_raw >= 9 {
                         if avail_raw <= tail_n_len {
@@ -3819,6 +3846,7 @@ fn splice_orf_into_defective_cds_opts(
                                 {
                                     patched = cand;
                                     any_spliced = true;
+                                    right_bound = right_bound.min(ns);
                                 }
                             }
                         } else {
@@ -3848,6 +3876,7 @@ fn splice_orf_into_defective_cds_opts(
                                 {
                                     patched = cand;
                                     any_spliced = true;
+                                    right_bound = right_bound.min(ns);
                                 }
                             }
                         }
@@ -3856,9 +3885,14 @@ fn splice_orf_into_defective_cds_opts(
             }
             // Internal N-run `[ns..ne)` with left anchor only: hardened coordinate- & repeat-guarded partial fill
             (Some((ax_l, ay_l)), None) if allow_one_sided_internal && ne < orig.len() => {
+                if ne > right_bound || ne > patched.len() {
+                    continue;
+                }
                 let diag = ay_l as isize - ax_l as isize;
                 let has_competing_diag = anchors_nt.iter().any(|&(ox, oy)| {
-                    ox.abs_diff(ax_l) <= 300 && (oy as isize - ox as isize) != diag
+                    ox <= right_bound
+                        && ox.abs_diff(ax_l) <= 300
+                        && (oy as isize - ox as isize) != diag
                 });
                 let flank_l = ns - ax_l;
                 if !has_competing_diag && orf.len() > ay_l + flank_l {
@@ -3904,6 +3938,7 @@ fn splice_orf_into_defective_cds_opts(
                             {
                                 patched = cand;
                                 any_spliced = true;
+                                right_bound = right_bound.min(ns);
                             }
                         }
                     }
@@ -8669,5 +8704,99 @@ mod tests {
         assert_eq!(hits[0].tier, RescueTier::LowExpressionRejected);
         assert_eq!(hits[1].tier, RescueTier::RescuedGuideOnly);
         assert_eq!(hits[2].tier, RescueTier::RescuedAnchored);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 23: Adjacent N-Runs + Downstream Variable-Length Shrink (No Panic)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_adjacent_nruns_variable_length_shrink_no_panic() {
+        let gc = GeneticCode::standard();
+        let prefix = make_synthetic_cds(23_001, 133, false); // 399 bp
+        let bridge = make_synthetic_cds(23_002, 5, false); // 15 bp -> weak/single anchor
+        let mid_ins = make_synthetic_cds(23_003, 10, false); // 30 bp replacing 150-bp placeholder (-120 bp shrink!)
+        let suffix = make_synthetic_cds(23_004, 22, true); // 66 bp
+
+        // `orig`: 399 prefix + 90 N ([399..489)) + 15 bridge ([489..504)) + 150 N ([504..654)) + 66 suffix = 720 bp
+        let mut defective = prefix.clone();
+        defective.extend_from_slice(&vec![b'N'; 90]);
+        defective.extend_from_slice(&bridge);
+        defective.extend_from_slice(&vec![b'N'; 150]);
+        defective.extend_from_slice(&suffix);
+        assert_eq!(defective.len(), 720);
+
+        // `orf`: replaces [504..654) (150 bp) with 30-bp `mid_ins` (-120 bp), shrinking `patched.len()` to 600 < 654!
+        let mut orf = prefix.clone();
+        orf.extend_from_slice(&make_synthetic_cds(23_005, 30, false));
+        orf.extend_from_slice(&bridge);
+        orf.extend_from_slice(&mid_ins);
+        orf.extend_from_slice(&suffix);
+        assert_eq!(orf.len(), 600);
+
+        for allow_one in [false, true] {
+            let patch = splice_orf_into_defective_cds_opts(
+                "HLcavPor4_SHRINK",
+                &defective,
+                &orf,
+                Some("c_shrink"),
+                &gc,
+                allow_one,
+            );
+            assert_eq!(patch.action, PatchAction::SplicedNgapInplace);
+            assert_eq!(patch.patched_len_nt % 3, 0);
+            assert_eq!(patch.internal_stops, 0);
+            assert!(patch.patched_non_n > patch.orig_non_n);
+            assert!(patch.patched_len_nt <= 600);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 24: Adjacent N-Runs + Downstream Variable-Length Growth (No Shift)
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_adjacent_nruns_variable_length_grow_no_coord_shift() {
+        let gc = GeneticCode::standard();
+        let prefix = make_synthetic_cds(24_001, 133, false); // 399 bp
+        let bridge = make_synthetic_cds(24_002, 5, false); // 15 bp ([489..504))
+        let mid_grow = make_synthetic_cds(24_003, 60, false); // 180 bp replacing 150-bp placeholder (+30 bp growth!)
+        let suffix = make_synthetic_cds(24_004, 22, true); // 66 bp
+
+        // `orig`: 399 prefix + 90 N ([399..489)) + 15 bridge ([489..504)) + 150 N ([504..654)) + 66 suffix = 720 bp
+        let mut defective = prefix.clone();
+        defective.extend_from_slice(&vec![b'N'; 90]);
+        defective.extend_from_slice(&bridge);
+        defective.extend_from_slice(&vec![b'N'; 150]);
+        defective.extend_from_slice(&suffix);
+        assert_eq!(defective.len(), 720);
+
+        let mut expected_downstream = bridge.clone();
+        expected_downstream.extend_from_slice(&mid_grow);
+        expected_downstream.extend_from_slice(&suffix);
+
+        // `orf`: keep upstream `[399..489)` diverged/unresolvable or mismatched so ONLY `[504..654)` grows;
+        // verify the upstream iteration NEVER crosses `right_bound` into `[504..)`!
+        let mut orf = make_synthetic_cds(24_005, 163, false); // unrelated 5' prefix
+        orf.extend_from_slice(&bridge);
+        orf.extend_from_slice(&mid_grow);
+        orf.extend_from_slice(&suffix);
+        assert_eq!(orf.len(), 489 + 15 + 180 + 66);
+
+        let patch = splice_orf_into_defective_cds_opts(
+            "GROW_EXON_TEST",
+            &defective,
+            &orf,
+            Some("c_grow"),
+            &gc,
+            false,
+        );
+        assert_eq!(patch.action, PatchAction::SplicedNgapInplace);
+        assert_eq!(patch.patched_len_nt, 750);
+        assert_eq!(patch.internal_stops, 0);
+        let p_bytes = patch.patched_seq.as_bytes();
+        // Upstream prefix and [399..489) remain intact without shifted slicing across `right_bound`
+        assert_eq!(&p_bytes[..399], prefix.as_slice());
+        assert!(p_bytes[399..489].iter().all(|&b| b == b'N'));
+        // Downstream spliced exon + 3' suffix matches expected sequence byte-for-byte
+        assert_eq!(&p_bytes[489..], expected_downstream.as_slice());
     }
 }

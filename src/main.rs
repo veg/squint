@@ -24,7 +24,7 @@ use squint::storage::{
 
 fn print_usage() {
     eprintln!(
-        "SQUINT v0.2.1 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
+        "SQUINT v0.2.2 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
            squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]\n  \
            squint index       <targets.fa|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ 0] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]\n  \

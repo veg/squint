@@ -19,8 +19,9 @@ If you already use `MAFFT`, `MUSCLE`, `Clustal Omega`, or `PRANK`, you can drop 
    - [4.3 DNA & Whole-Genome Data](#43-dna--whole-genome-data)
 5. [What to Do With Clade-Restricted Regions (`CladeLocalFine`)](#5-what-to-do-with-clade-restricted-regions-cladelocalfine)
 6. [What to Do With Anchored Horizon Bubbles (`HorizonBubbleReport`)](#6-what-to-do-with-anchored-horizon-bubbles-horizonbubblereport)
-7. [Using the Browser WebAssembly Workbench](#7-using-the-browser-webassembly-workbench)
-8. [Command Cheat Sheet](#8-command-cheat-sheet)
+7. [Proteome-Scale Streaming Search & CDS Rescue (`squint index` / `squint search`)](#7-proteome-scale-streaming-search--cds-rescue-squint-index--squint-search)
+8. [Using the Browser WebAssembly Workbench](#8-using-the-browser-webassembly-workbench)
+9. [Command Cheat Sheet](#9-command-cheat-sheet)
 
 ---
 
@@ -492,7 +493,35 @@ Validated against published experimental evolution benchmarks (`benchmarks/run_e
 
 ---
 
-## 7. Using the Browser WebAssembly Workbench
+## 7. Proteome-Scale Streaming Search & CDS Rescue (`squint index` / `squint search`)
+
+For genome annotation backfill and transcriptome rescue across `~20,000` guides without writing raw assembled contigs to disk, build a binary `.sqi` dual-alphabet (`nt` + 3-frame biophysical `aa6`) index once with `squint index` and stream compressed FASTA into `squint search`:
+
+```bash
+# 1. Index intact sister guides once (~2s)
+./target/release/squint index sister_guides.fa -o guides.sqi -T 8
+
+# 2. Stream Logan contigs directly from curl | zstd -dc, rescue defective N-gaps, and emit hits
+curl -sS --retry 3 https://s3.amazonaws.com/logan-pub/c/SRR10338508/SRR10338508.contigs.fa.zst \
+  | zstd -dc \
+  | ./target/release/squint search guides.sqi - \
+      --min-ka 5.0 --min-len 120 -T 4 \
+      --splice-targets defective_targets.fa \
+      --out-patched rescued_targets.fa \
+      -o hits.tsv -j hits.jsonl
+```
+
+Key capabilities built into `squint search`:
+- **`OrthoQ` Paralog Competition (`--min-margin`, `--top-k`):** Competes runner-up genes in Phase A and flags ambiguous gene-conversion tracts as `paralog_ambiguous`.
+- **Self-Anchor & Contamination Screening (`--self-anchor`, `--contam-db`):** Distinguishes bona fide target rescues (`rescued_anchored`) from mis-mapped paralogs (`rescued_rejected_self_mismatch`) and foreign contaminants (`contam_rejected`).
+- **Coordinate-Preserving CDS Splicing (`--splice-targets`, `--out-patched`, `--merge-all-contigs`):** Patches internal `N`-runs (two-sided bridging and tip-trimmed one-sided partial fills) or absent CDSs while enforcing `len % 3 == 0`, strict non-`N` gain, and zero new internal stops.
+- **Locus Adjudication:** Classify suspected genomic frameshifts (`--adjudicate-frameshifts`) and horizon bubbles (`--adjudicate-bubbles`) in one pass.
+
+See [`SEARCH.md`](SEARCH.md) for all flags, JSONL schemas, output tier definitions, and benchmark validation.
+
+---
+
+## 8. Using the Browser WebAssembly Workbench
 
 Everything in this tutorial runs natively inside your browser with zero installation at **[https://veg.github.io/squint/](https://veg.github.io/squint/)**:
 
@@ -504,12 +533,14 @@ Everything in this tutorial runs natively inside your browser with zero installa
 
 ---
 
-## 8. Command Cheat Sheet
+## 9. Command Cheat Sheet
 
 | Task | Command |
 | :--- | :--- |
 | **Flat FASTA alignment** | `squint input.fa --mode codon\|protein\|dna\|auto -o out.fa` |
 | **Align + save indexed archive + JSON** | `squint input.fa --mode codon -o out.fa --hdb out.hdb --hnex out.hnex -j out.json` |
+| **Build proteome search index** | `squint index targets.fa -o db.sqi [-T threads]` |
+| **Stream contigs & patch defective CDS** | `zstd -dc reads.fa.zst \| squint search db.sqi - --min-ka 5.0 --min-len 120 --splice-targets def.fa --out-patched patched.fa -o hits.tsv` |
 | **Inspect components, clades & bubbles** | `squint inspect out.hdb` |
 | **Extract gap-clean universal core** | `squint subset out.hdb --scale global-core -o core.fa` |
 | **Isolate one homology component ($K>1$)** | `squint subset out.hdb --component 0 -o comp0.fa` |

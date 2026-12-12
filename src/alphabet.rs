@@ -142,6 +142,124 @@ pub fn byte_to_nt(b: u8) -> Option<u8> {
 }
 
 #[inline]
+pub fn complement_nt_byte(b: u8) -> u8 {
+    match b.to_ascii_uppercase() {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        b'T' | b'U' => b'A',
+        b'R' => b'Y',
+        b'Y' => b'R',
+        b'S' => b'S',
+        b'W' => b'W',
+        b'K' => b'M',
+        b'M' => b'K',
+        b'B' => b'V',
+        b'V' => b'B',
+        b'D' => b'H',
+        b'H' => b'D',
+        b'N' => b'N',
+        other => other,
+    }
+}
+
+/// Reverse-complement an uppercase/lowercase nucleotide slice, stripping whitespace/gaps.
+pub fn reverse_complement_nt(seq: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(seq.len());
+    for &b in seq.iter().rev() {
+        if !b.is_ascii_whitespace() && b != b'-' && b != b'.' {
+            out.push(complement_nt_byte(b));
+        }
+    }
+    out
+}
+
+/// Translate a sanitized nucleotide sequence in `frame_offset` (`0..3`), returning:
+/// `0..20` = unambiguous amino acid index, `254` = unambiguous stop codon (`*`), `255` = ambiguous (`X`).
+pub fn translate_frame_aa(seq: &[u8], frame_offset: usize, gc: &GeneticCode) -> Vec<u8> {
+    if seq.len() < frame_offset + 3 {
+        return Vec::new();
+    }
+    let n_cod = (seq.len() - frame_offset) / 3;
+    let mut out = Vec::with_capacity(n_cod);
+    for c in 0..n_cod {
+        let base = frame_offset + 3 * c;
+        let m0 = byte_to_nt_mask(seq[base]).unwrap_or(0);
+        let m1 = byte_to_nt_mask(seq[base + 1]).unwrap_or(0);
+        let m2 = byte_to_nt_mask(seq[base + 2]).unwrap_or(0);
+        if m0 == 0 || m1 == 0 || m2 == 0 {
+            out.push(255);
+            continue;
+        }
+        let smask = gc.resolve_masks_to_sense_mask(m0, m1, m2);
+        if smask == 0 {
+            out.push(254);
+        } else {
+            let aa_m = gc.sense_mask_to_aa_mask(smask);
+            if aa_m.count_ones() == 1 {
+                out.push(aa_m.trailing_zeros() as u8);
+            } else {
+                out.push(255);
+            }
+        }
+    }
+    out
+}
+
+/// Translate a nucleotide sequence in all 6 frames (`[+0, +1, +2, -0, -1, -2]`).
+pub fn translate_6frame(seq: &[u8], gc: &GeneticCode) -> [Vec<u8>; 6] {
+    let rc = reverse_complement_nt(seq);
+    [
+        translate_frame_aa(seq, 0, gc),
+        translate_frame_aa(seq, 1, gc),
+        translate_frame_aa(seq, 2, gc),
+        translate_frame_aa(&rc, 0, gc),
+        translate_frame_aa(&rc, 1, gc),
+        translate_frame_aa(&rc, 2, gc),
+    ]
+}
+
+#[inline]
+pub fn is_unambiguous_stop_triplet_bytes(b0: u8, b1: u8, b2: u8, gc: &GeneticCode) -> bool {
+    let (Some(m0), Some(m1), Some(m2)) =
+        (byte_to_nt_mask(b0), byte_to_nt_mask(b1), byte_to_nt_mask(b2))
+    else {
+        return false;
+    };
+    if m0 == 0 || m1 == 0 || m2 == 0 {
+        return false;
+    }
+    gc.resolve_masks_to_sense_mask(m0, m1, m2) == 0
+}
+
+/// Count unambiguous in-frame stop codons across `seq` (`0, 3, 6, ...`), returning
+/// `(internal_stops, has_terminal_stop)`.
+pub fn count_internal_stops_nt(
+    seq: &[u8],
+    gc: &GeneticCode,
+    allow_terminal_stop: bool,
+) -> (usize, bool) {
+    let n_cod = seq.len() / 3;
+    if n_cod == 0 {
+        return (0, false);
+    }
+    let mut internal_stops = 0usize;
+    let mut has_terminal_stop = false;
+    for c in 0..n_cod {
+        let is_stop =
+            is_unambiguous_stop_triplet_bytes(seq[3 * c], seq[3 * c + 1], seq[3 * c + 2], gc);
+        if is_stop {
+            if c + 1 == n_cod && allow_terminal_stop && seq.len().is_multiple_of(3) {
+                has_terminal_stop = true;
+            } else {
+                internal_stops += 1;
+            }
+        }
+    }
+    (internal_stops, has_terminal_stop)
+}
+
+#[inline]
 pub fn byte_to_aa_mask(b: u8) -> Option<u32> {
     match b.to_ascii_uppercase() {
         b'A' => Some(1u32 << 0),

@@ -6,7 +6,7 @@ Conventional multiple sequence aligners (`MAFFT`, `MUSCLE`, `Clustal Omega`) for
 
 SQUINT replaces ad-hoc heuristic scores and empirical lookup matrices with exact Kraft-tight predictive coding over a 5-state finite-state pair transducer and multi-scale hierarchical profile provenance.
 
-> **New to SQUINT?** Read the **[Step-by-Step User Tutorial](TUTORIAL.md)** (DNA, Protein, Codon, Flat FASTA workflows, `CladeLocalFine` clade extraction, and `HorizonBubble` analysis), try the **[Interactive Web Tutorial](https://veg.github.io/squint/tutorial.html)**, or launch the zero-install **[Browser WebAssembly Workbench](https://veg.github.io/squint/)**.
+> **New to SQUINT?** Read the **[Step-by-Step User Tutorial](TUTORIAL.md)** (DNA, Protein, Codon, Flat FASTA workflows, `CladeLocalFine` clade extraction, and `HorizonBubble` analysis), the **[Proteome Search & Transcript Rescue Guide](SEARCH.md)** (`squint index` / `squint search`), try the **[Interactive Web Tutorial](https://veg.github.io/squint/tutorial.html)**, or launch the zero-install **[Browser WebAssembly Workbench](https://veg.github.io/squint/)**.
 
 ---
 
@@ -61,6 +61,8 @@ The compiled binary is at `./target/release/squint`.
 ### Synopsis
 ```text
 squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]
+squint index  <targets.fa|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ 0] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]
+squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--strand both|plus|minus] [--min-ka 0.0] [--min-len 0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]
 squint ancestors <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]
 squint convert <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>
 squint subset  <in.hnex|in.hdb> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]
@@ -97,6 +99,13 @@ squint inspect <in.hdb|in.hnex>
   -o cd2.anc.fa \
   --profiles cd2.anc.tsv \
   -j cd2.anc.json
+
+# Index a proteome for dual-alphabet (nt + 6-class AA) search and stream contigs from stdin
+./target/release/squint index targets.fa -o targets.sqi -T 8
+curl -sS https://s3.amazonaws.com/logan-pub/c/SRR10338508/SRR10338508.contigs.fa.zst \
+  | zstd -dc \
+  | ./target/release/squint search targets.sqi - --min-ka 5.0 --min-len 120 -T 4 \
+      --splice-targets defective.fa --out-patched patched.fa -o hits.tsv
 ```
 
 ---
@@ -109,6 +118,7 @@ squint inspect <in.hdb|in.hnex>
 | **Hierarchical NEXUS** | `-o out.hnex` / `--hnex` | Human-readable extended NEXUS carrying full alignments alongside a `BEGIN HOMOLOGY;` provenance block (guide tree merges, `GlobalFine`/`CladeLocalFine`/`LineagePrivate` column scales, repaired frameshifts, and `HorizonBubbleReport` metadata). |
 | **Hierarchical SQLite Archive** | `-o out.hdb` / `--hdb` | Single-file indexed relational store enabling lossless round-trips (`convert`) and sub-60 ms indexed queries (`subset --region`, `--clade`, `--component`, `--taxa`, `--scale global-core`) without reparsing the full genome matrix. |
 | **JSON Provenance Ledger** | `-j ledger.json` | Complete serialized `CohortHomologyLedger` including per-component alignments, MDL compression totals ($L_0 \to L_{\text{prov}}$ in nats), frameshift events, and horizon bubble biophysics. |
+| **Serialized Search Index** | `-o db.sqi` (`squint index`) | Dual-alphabet (`nt` + 3-frame biophysical `aa6`) Compressed Sparse Row minimizer index with 20-bit prefix lookup buckets for fast `squint search` queries. |
 
 ---
 
@@ -169,6 +179,15 @@ Across 5 generative evolutionary regimes (homogeneous star trees, structured `LG
 
 Indexed `squint subset --region` queries on `.hdb` archives complete in **`34.45 ms`** (`C1A` HXB2 `pol-RT`, 34 taxa $\times$ 1,020 cols) and **`55.16 ms`** (`C2B` human `COX1`, 24 taxa $\times$ 1,823 cols).
 
+### 6. Proteome-Scale Homology Search & Transcript Rescue (`squint index` / `squint search`)
+[`benchmarks/run_squint_search_benchmark.py`](benchmarks/run_squint_search_benchmark.py) ([`squint_search_benchmark_summary.json`](benchmarks/squint_search_benchmark_summary.json); CLI reference in [`SEARCH.md`](SEARCH.md))
+
+- **Proteome Streaming Throughput (`HLvicPac4` `19,946` guides $\times$ `SRR10338508`, `-T 4`, `--min-ka 5.0 --min-len 120`):** Indexes in `2.25 s` (`201.73 MB` `.sqi`) and streams `35,062` hits in **`29.07 s` wall** with **`876.01 MB` peak RSS** and **`0 B` raw contig disk usage**.
+- **Pilot-10 Showcase & Skipped Partials:** Recovers **`9/9` showcase loci** (`ortho_q == 60`, `0` internal stops) and cleanly splices **`4/5` `SKIPPED_PARTIAL_NO_ANCHOR` regressions** (`len % 3 == 0`, `+81` to `+390` non-`N` bases, `0` stops).
+- **`hg38` 600-Gene Synthetic Holdout (`18,317` `HLpanTro7`/`panTro6` guides):**
+  - `pilot10_5runs`: **`64`** masked exons rescued (vs. `52` baseline), **`99.991%`** mean base identity, **`100.0%`** precision (`>= 99%` id), **`100.0%` (`116/116`)** covered frameshift artifact recall, **`0.0%` (`0/79`)** intact control FPR.
+  - `toga2_tier1_5runs`: **`150`** masked exons rescued (vs. `121` baseline), **`99.50%`** mean base identity, **`98.0%`** precision (`>= 99%` id), **`100.0%` (`159/159`)** covered frameshift artifact recall, **`0.0%` (`0/143`)** intact control FPR.
+
 ---
 
 ## Interactive WebAssembly Workbench (`docs/`)
@@ -190,6 +209,8 @@ wasm-pack build --target web --release --no-pack --out-dir docs/pkg
 ```text
 .
 ├── Cargo.toml                  # Crate manifest & release optimization profile
+├── TUTORIAL.md                 # Step-by-step CLI & Web Workbench user tutorial
+├── SEARCH.md                   # Complete CLI guide & schemas for `squint index` & `squint search`
 ├── WEB_APP_UI_UX_SPEC.md       # UI/UX design specification for the browser workbench
 ├── docs/                       # Static GitHub Pages WebAssembly app (index.html, worker.js, pkg/, examples/)
 ├── src/
@@ -197,11 +218,13 @@ wasm-pack build --target web --release --no-pack --out-dir docs/pkg
 │   ├── mdl.rs                  # Elias-Rissanen integer codes, KT & Dirichlet-Multinomial encoders
 │   ├── models.rs               # Parameter-free continuous-time Markov kernels & column mixtures
 │   ├── transducer.rs           # 5-state Kraft-tight Forward-Backward, chaining, & frameshift repair
+│   ├── hybrid.rs               # Hybrid 1-nt/3-nt exon–intron transducer & path partition bounds
 │   ├── multiseq.rs             # Progressive multi-scale profile aligner, scale labeling & LOO refine
 │   ├── ancestors.rs            # Scale-aware Inside-Outside marginal ASR, ML branch/ω fit & bubble profiles
+│   ├── search.rs               # Proteome CSR index, streaming homology search, splicing & adjudication
 │   ├── storage.rs              # .hnex / .hdb (libsqlite3 FFI) / FASTA archives & indexed subsetting
-│   ├── lib.rs                  # Public library exports, WASM bindings & 42 unit/integration tests
-│   └── main.rs                 # CLI entrypoint (align, ancestors, convert, subset, inspect)
+│   ├── lib.rs                  # Public library exports, WASM bindings & 55 unit/integration tests
+│   └── main.rs                 # CLI entrypoint (align, index, search, ancestors, convert, subset, inspect)
 └── benchmarks/                 # Self-contained benchmark harnesses, fixtures, CSV/JSON summaries, plots
 ```
 

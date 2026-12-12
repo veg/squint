@@ -202,37 +202,50 @@ impl SingleSeqNullProfile {
         let switch_to_rep = 0.008; // cost ~4.8 nats to enter a repeat tract
         let stay_in_rep = 0.95; // expected repeat run ~20 units once active
         let rep_eps = 0.02; // smoothing inside repeat expert
+        let rep_miss = rep_eps / k_f;
+        let rep_hit = rep_miss + (1.0 - rep_eps);
 
-        #[inline]
+        #[inline(always)]
         fn fixed_share_step(
-            weights: &mut [f64],
-            post: &mut [f64],
+            weights: &mut [f64; MAX_REPEAT_PERIOD + 1],
+            post: &mut [f64; MAX_REPEAT_PERIOD + 1],
             switch_to_rep: f64,
             stay_in_rep: f64,
             p_max: usize,
         ) {
-            let post_sum: f64 = post.iter().sum();
+            let mut post_sum = 0.0f64;
+            for &v in post.iter() {
+                post_sum += v;
+            }
             if post_sum > 0.0 {
+                let inv_ps = 1.0 / post_sum;
                 for w in post.iter_mut() {
-                    *w /= post_sum;
+                    *w *= inv_ps;
                 }
             } else {
-                post.copy_from_slice(weights);
+                *post = *weights;
             }
             let post_comp = post[0];
-            let post_rep_tot: f64 = post[1..].iter().sum();
+            let mut post_rep_tot = 0.0f64;
+            for &v in &post[1..] {
+                post_rep_tot += v;
+            }
             weights[0] = post_comp * (1.0 - switch_to_rep) + post_rep_tot * (1.0 - stay_in_rep);
             let enter_each = (post_comp * switch_to_rep) / (p_max as f64);
             for p in 1..=p_max {
                 weights[p] = post[p] * stay_in_rep + enter_each;
             }
-            let w_sum: f64 = weights.iter().sum();
+            let mut w_sum = 0.0f64;
+            for &v in weights.iter() {
+                w_sum += v;
+            }
+            let inv_ws = 1.0 / w_sum;
             for w in weights.iter_mut() {
-                *w /= w_sum;
+                *w *= inv_ws;
             }
         }
 
-        #[inline]
+        #[inline(always)]
         fn period_mask_lik(
             obs_mask: u64,
             prev_mask: u64,
@@ -251,10 +264,9 @@ impl SingleSeqNullProfile {
             }
         }
 
-        let mut counts = vec![0.0f64; alphabet_size];
+        let mut counts_plus_prior: Vec<f64> = bg_pi.iter().map(|&p| alpha_0 * p).collect();
         let mut n_obs = 0.0f64;
-        // Expert weights: index 0 = compositional expert, indices 1..=p_max = period-p repeat experts.
-        let mut weights = vec![0.0f64; p_max + 1];
+        let mut weights = [0.0f64; MAX_REPEAT_PERIOD + 1];
         weights[0] = 1.0 - init_rep_total;
         for p in 1..=p_max {
             weights[p] = init_rep_total / (p_max as f64);
@@ -264,74 +276,55 @@ impl SingleSeqNullProfile {
         let mut site_repeat_weight = Vec::with_capacity(l);
         let mut site_m0_dist = vec![0.0f64; l * alphabet_size];
         let mut payload_nats = 0.0;
-
-        let mut comp_dist = vec![0.0f64; alphabet_size];
-        let mut rep_buf = vec![0.0f64; alphabet_size];
-        let mut post = vec![0.0f64; p_max + 1];
+        let mut post = [0.0f64; MAX_REPEAT_PERIOD + 1];
 
         for i in 0..l {
-            // 1. Prequential compositional distribution P_comp(. | X_{<i})
-            let denom = n_obs + alpha_0;
-            for a in 0..alphabet_size {
-                comp_dist[a] = (counts[a] + alpha_0 * bg_pi[a]) / denom;
+            let inv_denom = 1.0 / (n_obs + alpha_0);
+
+            // 1 & 2. Exact causal mixture M_0(. | X_{<i}) computed in one division-free pass
+            let w_comp = weights[0];
+            let mut rep_base_w = 0.0f64;
+            let mut comp_fallback_w = 0.0f64;
+            for p in 1..=p_max {
+                if p <= i && ambig_masks[i - p] != full_mask {
+                    rep_base_w += weights[p];
+                } else {
+                    comp_fallback_w += weights[p];
+                }
             }
 
-            // 2. Active repeat experts (for p > i or wildcard lag, period expert falls back to comp_dist so normalization holds!)
-            let w_comp = weights[0];
-            let w_rep_sum: f64 = weights[1..].iter().sum();
-
-            let rep_slice = &mut rep_buf[..alphabet_size];
-            if w_rep_sum > 1e-15 && i > 0 {
-                rep_slice.fill(0.0);
-                for p in 1..=p_max {
-                    let wp = weights[p] / w_rep_sum;
-                    if p <= i && ambig_masks[i - p] != full_mask {
-                        let pmask = ambig_masks[i - p];
-                        let base = rep_eps / k_f;
-                        for a in 0..alphabet_size {
-                            rep_slice[a] += wp * base;
-                        }
+            let comp_scale = (w_comp + comp_fallback_w) * inv_denom;
+            let base_add = rep_base_w * rep_miss;
+            let m0_slice = &mut site_m0_dist[i * alphabet_size..(i + 1) * alphabet_size];
+            for a in 0..alphabet_size {
+                m0_slice[a] = counts_plus_prior[a] * comp_scale + base_add;
+            }
+            if i > 0 {
+                for p in 1..=p_max.min(i) {
+                    let pmask = ambig_masks[i - p];
+                    if pmask != full_mask {
+                        let wp_spike = weights[p] * (1.0 - rep_eps);
                         let pc = pmask.count_ones();
                         if pc == 1 {
-                            rep_slice[tokens[i - p] as usize] += wp * (1.0 - rep_eps);
+                            m0_slice[tokens[i - p] as usize] += wp_spike;
                         } else {
-                            let share = wp * (1.0 - rep_eps) / (pc as f64);
+                            let share = wp_spike / (pc as f64);
                             let mut mm = pmask;
                             while mm != 0 {
                                 let a = mm.trailing_zeros() as usize;
                                 mm &= mm - 1;
-                                rep_slice[a] += share;
+                                m0_slice[a] += share;
                             }
-                        }
-                    } else {
-                        for a in 0..alphabet_size {
-                            rep_slice[a] += wp * comp_dist[a];
                         }
                     }
                 }
-            } else {
-                rep_slice.copy_from_slice(&comp_dist);
             }
 
             let mask = ambig_masks[i];
-            // Effective repeat predictability weight (0 at wildcard sites or i=0)
-            let active_rep_mass: f64 = if mask == full_mask {
-                0.0
-            } else {
-                (1..=p_max.min(i))
-                    .filter(|&p| ambig_masks[i - p] != full_mask)
-                    .map(|p| weights[p])
-                    .sum()
-            };
+            let active_rep_mass: f64 = if mask == full_mask { 0.0 } else { rep_base_w };
             site_repeat_weight.push(active_rep_mass.clamp(0.0, 0.99));
 
-            // 3. Exact causal mixture M_0(. | X_{<i})
-            let m0_slice = &mut site_m0_dist[i * alphabet_size..(i + 1) * alphabet_size];
-            for a in 0..alphabet_size {
-                m0_slice[a] = w_comp * comp_dist[a] + w_rep_sum * rep_slice[a];
-            }
-
-            // 4. Causal observation probability, Bayes update, and Fixed-Share step
+            // 3. Causal observation probability, Bayes update, and Fixed-Share step
             if mask.count_ones() == 1 {
                 let obs = tokens[i] as usize;
                 let p_obs = m0_slice[obs].max(1e-300);
@@ -339,32 +332,31 @@ impl SingleSeqNullProfile {
                 site_ln_m0.push(ln_p);
                 payload_nats -= ln_p;
 
-                post[0] = weights[0] * comp_dist[obs];
+                let comp_obs = counts_plus_prior[obs] * inv_denom;
+                post[0] = weights[0] * comp_obs;
                 for p in 1..=p_max {
                     let lik_p = if p <= i {
-                        period_mask_lik(
-                            mask,
-                            ambig_masks[i - p],
-                            full_mask,
-                            comp_dist[obs],
-                            rep_eps,
-                            k_f,
-                        )
+                        let pmask = ambig_masks[i - p];
+                        if pmask == full_mask {
+                            comp_obs
+                        } else if pmask.count_ones() == 1 {
+                            if pmask == mask { rep_hit } else { rep_miss }
+                        } else {
+                            period_mask_lik(mask, pmask, full_mask, comp_obs, rep_eps, k_f)
+                        }
                     } else {
-                        comp_dist[obs]
+                        comp_obs
                     };
                     post[p] = weights[p] * lik_p;
                 }
                 fixed_share_step(&mut weights, &mut post, switch_to_rep, stay_in_rep, p_max);
-                counts[obs] += 1.0;
+                counts_plus_prior[obs] += 1.0;
                 n_obs += 1.0;
             } else if mask == full_mask {
-                // Full wildcard: P_0(Sigma | X_{<i}) == 1.0 identically => 0.0 nats, zero composition/repeat drift
                 site_ln_m0.push(0.0);
-                post.copy_from_slice(&weights);
+                post = weights;
                 fixed_share_step(&mut weights, &mut post, switch_to_rep, stay_in_rep, p_max);
             } else {
-                // Partial IUPAC ambiguity: sum M_0 over compatible states
                 let mut p_obs = 0.0;
                 let mut lik_0 = 0.0;
                 let mut mm = mask;
@@ -372,7 +364,7 @@ impl SingleSeqNullProfile {
                     let a = mm.trailing_zeros() as usize;
                     mm &= mm - 1;
                     p_obs += m0_slice[a];
-                    lik_0 += comp_dist[a];
+                    lik_0 += counts_plus_prior[a] * inv_denom;
                 }
                 let ln_p = p_obs.max(1e-300).ln();
                 site_ln_m0.push(ln_p);
@@ -388,30 +380,29 @@ impl SingleSeqNullProfile {
                     post[p] = weights[p] * lik_p;
                 }
                 fixed_share_step(&mut weights, &mut post, switch_to_rep, stay_in_rep, p_max);
-                let inv_lik0 = 1.0 / lik_0.max(1e-300);
+                let inv_lik0 = inv_denom / lik_0.max(1e-300);
                 let mut mm = mask;
                 while mm != 0 {
                     let a = mm.trailing_zeros() as usize;
                     mm &= mm - 1;
-                    counts[a] += comp_dist[a] * inv_lik0;
+                    counts_plus_prior[a] += counts_plus_prior[a] * inv_lik0;
                 }
                 n_obs += 1.0;
             }
         }
 
+        let inv_tot = 1.0 / (n_obs + alpha_0);
         let mut stationary_pi = vec![0.0f64; alphabet_size];
-        let tot_denom = n_obs + alpha_0;
         for a in 0..alphabet_size {
-            stationary_pi[a] = (counts[a] + alpha_0 * bg_pi[a]) / tot_denom;
+            stationary_pi[a] = counts_plus_prior[a] * inv_tot;
         }
 
-        // Compute reverse-pass repeat weights on tokens.rev() so `ref_repeat_weight` captures
-        // the start boundary of tandem repeats on an already-transmitted conditioning sequence X!
+        // Reverse-pass repeat weights on tokens.rev()
         let mut ref_repeat_weight = site_repeat_weight.clone();
         if l > 1 {
-            let mut r_counts = vec![0.0f64; alphabet_size];
+            let mut r_counts_plus_prior: Vec<f64> = bg_pi.iter().map(|&p| alpha_0 * p).collect();
             let mut r_n_obs = 0.0f64;
-            let mut r_weights = vec![0.0f64; p_max + 1];
+            let mut r_weights = [0.0f64; MAX_REPEAT_PERIOD + 1];
             r_weights[0] = 1.0 - init_rep_total;
             for p in 1..=p_max {
                 r_weights[p] = init_rep_total / (p_max as f64);
@@ -419,10 +410,10 @@ impl SingleSeqNullProfile {
             for step in 0..l {
                 let orig_i = l - 1 - step;
                 let mask = ambig_masks[orig_i];
-                let r_denom = r_n_obs + alpha_0;
+                let inv_r_denom = 1.0 / (r_n_obs + alpha_0);
 
                 if mask == full_mask {
-                    post.copy_from_slice(&r_weights);
+                    post = r_weights;
                     fixed_share_step(&mut r_weights, &mut post, switch_to_rep, stay_in_rep, p_max);
                     continue;
                 }
@@ -437,25 +428,25 @@ impl SingleSeqNullProfile {
 
                 if mask.count_ones() == 1 {
                     let obs = tokens[orig_i] as usize;
-                    let r_comp_obs = (r_counts[obs] + alpha_0 * bg_pi[obs]) / r_denom;
+                    let r_comp_obs = r_counts_plus_prior[obs] * inv_r_denom;
                     post[0] = r_weights[0] * r_comp_obs;
                     for p in 1..=p_max {
                         let lik_p = if p <= step {
-                            period_mask_lik(
-                                mask,
-                                ambig_masks[orig_i + p],
-                                full_mask,
-                                r_comp_obs,
-                                rep_eps,
-                                k_f,
-                            )
+                            let pmask = ambig_masks[orig_i + p];
+                            if pmask == full_mask {
+                                r_comp_obs
+                            } else if pmask.count_ones() == 1 {
+                                if pmask == mask { rep_hit } else { rep_miss }
+                            } else {
+                                period_mask_lik(mask, pmask, full_mask, r_comp_obs, rep_eps, k_f)
+                            }
                         } else {
                             r_comp_obs
                         };
                         post[p] = r_weights[p] * lik_p;
                     }
                     fixed_share_step(&mut r_weights, &mut post, switch_to_rep, stay_in_rep, p_max);
-                    r_counts[obs] += 1.0;
+                    r_counts_plus_prior[obs] += 1.0;
                     r_n_obs += 1.0;
                 } else {
                     let mut lik_0 = 0.0;
@@ -463,7 +454,7 @@ impl SingleSeqNullProfile {
                     while mm != 0 {
                         let a = mm.trailing_zeros() as usize;
                         mm &= mm - 1;
-                        lik_0 += (r_counts[a] + alpha_0 * bg_pi[a]) / r_denom;
+                        lik_0 += r_counts_plus_prior[a] * inv_r_denom;
                     }
                     post[0] = r_weights[0] * lik_0;
                     for p in 1..=p_max {
@@ -482,13 +473,12 @@ impl SingleSeqNullProfile {
                         post[p] = r_weights[p] * lik_p;
                     }
                     fixed_share_step(&mut r_weights, &mut post, switch_to_rep, stay_in_rep, p_max);
-                    let inv_lik0 = 1.0 / lik_0.max(1e-300);
+                    let inv_lik0 = inv_r_denom / lik_0.max(1e-300);
                     let mut mm = mask;
                     while mm != 0 {
                         let a = mm.trailing_zeros() as usize;
                         mm &= mm - 1;
-                        let cp = (r_counts[a] + alpha_0 * bg_pi[a]) / r_denom;
-                        r_counts[a] += cp * inv_lik0;
+                        r_counts_plus_prior[a] += r_counts_plus_prior[a] * inv_lik0;
                     }
                     r_n_obs += 1.0;
                 }

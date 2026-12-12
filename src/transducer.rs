@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -99,7 +99,7 @@ pub fn coarse_regime_for(mode: SeqMode, reg: TransducerRegime) -> TransducerRegi
         },
         SeqMode::Codon => TransducerRegime {
             t_primary: (reg.t_primary + 0.85).min(2.50),
-            t_syn: (reg.t_syn + 3.00).min(10.0),
+            t_syn: 100.0,
         },
     }
 }
@@ -126,44 +126,64 @@ pub fn precompute_local_coarse_tilts(
     };
     let span = (2 * half_win).max(4);
     let mut out = vec![1.0f64; lx * k_alpha];
-    for i in 0..lx {
-        let lo = i.saturating_sub(span);
-        let hi = (i + 1).min(lx);
-        let dst = &mut out[i * k_alpha..(i + 1) * k_alpha];
-        dst.fill(0.0);
-        let mut valid_cnt = 0usize;
-        for pos in lo..hi {
-            let xm = seq_x.ambig_masks[pos];
-            if xm == full_mask {
-                continue;
+    let mut run_sum = vec![0.0f64; k_alpha];
+    let mut valid_cnt = 0usize;
+
+    let update_pos = |pos: usize, add: bool, sum_buf: &mut [f64], vcnt: &mut usize| {
+        let xm = seq_x.ambig_masks[pos];
+        if xm == full_mask {
+            return;
+        }
+        let sign = if add {
+            *vcnt += 1;
+            1.0f64
+        } else {
+            *vcnt = vcnt.saturating_sub(1);
+            -1.0f64
+        };
+        let mc = xm.count_ones();
+        if mc == 1 {
+            let xu = seq_x.tokens[pos] as usize;
+            let r_row = &copula_coarse_mat[xu * k_alpha..(xu + 1) * k_alpha];
+            for z in 0..k_alpha {
+                sum_buf[z] += sign * r_row[z];
             }
-            valid_cnt += 1;
-            let mc = xm.count_ones();
-            if mc == 1 {
-                let xu = seq_x.tokens[pos] as usize;
+        } else {
+            let scale = sign / (mc as f64);
+            let mut mm = xm;
+            while mm != 0 {
+                let xu = mm.trailing_zeros() as usize;
+                mm &= mm - 1;
                 let r_row = &copula_coarse_mat[xu * k_alpha..(xu + 1) * k_alpha];
                 for z in 0..k_alpha {
-                    dst[z] += r_row[z];
-                }
-            } else {
-                let inv_m = 1.0 / (mc as f64);
-                let mut mm = xm;
-                while mm != 0 {
-                    let xu = mm.trailing_zeros() as usize;
-                    mm &= mm - 1;
-                    let r_row = &copula_coarse_mat[xu * k_alpha..(xu + 1) * k_alpha];
-                    for z in 0..k_alpha {
-                        dst[z] += r_row[z] * inv_m;
-                    }
+                    sum_buf[z] += scale * r_row[z];
                 }
             }
         }
+    };
+
+    for i in 0..lx {
+        if i.is_multiple_of(256) {
+            run_sum.fill(0.0);
+            valid_cnt = 0;
+            let lo = i.saturating_sub(span);
+            for pos in lo..=i {
+                update_pos(pos, true, &mut run_sum, &mut valid_cnt);
+            }
+        } else {
+            if i > span {
+                update_pos(i - span - 1, false, &mut run_sum, &mut valid_cnt);
+            }
+            update_pos(i, true, &mut run_sum, &mut valid_cnt);
+        }
+
+        let dst = &mut out[i * k_alpha..(i + 1) * k_alpha];
         if valid_cnt == 0 {
             dst.fill(1.0);
         } else {
             let inv_w = 1.0 / (valid_cnt as f64);
             for z in 0..k_alpha {
-                dst[z] *= inv_w;
+                dst[z] = (run_sum[z] * inv_w).max(0.0);
             }
         }
     }
@@ -293,6 +313,46 @@ fn dot_k_unrolled(a: &[f64], b: &[f64]) -> f64 {
         i += 1;
     }
     (s0 + s1) + (s2 + s3)
+}
+
+#[inline(always)]
+fn dot20(a: &[f64; 20], b: &[f64; 20]) -> f64 {
+    let mut s0 = a[0] * b[0] + a[4] * b[4] + a[8] * b[8] + a[12] * b[12] + a[16] * b[16];
+    let mut s1 = a[1] * b[1] + a[5] * b[5] + a[9] * b[9] + a[13] * b[13] + a[17] * b[17];
+    let s2 = a[2] * b[2] + a[6] * b[6] + a[10] * b[10] + a[14] * b[14] + a[18] * b[18];
+    let s3 = a[3] * b[3] + a[7] * b[7] + a[11] * b[11] + a[15] * b[15] + a[19] * b[19];
+    s0 += s2;
+    s1 += s3;
+    s0 + s1
+}
+
+#[inline(always)]
+fn dot20_f32(a: &[f32; 20], b: &[f32; 20]) -> f32 {
+    let mut s0 = a[0] * b[0] + a[4] * b[4] + a[8] * b[8] + a[12] * b[12] + a[16] * b[16];
+    let mut s1 = a[1] * b[1] + a[5] * b[5] + a[9] * b[9] + a[13] * b[13] + a[17] * b[17];
+    let s2 = a[2] * b[2] + a[6] * b[6] + a[10] * b[10] + a[14] * b[14] + a[18] * b[18];
+    let s3 = a[3] * b[3] + a[7] * b[7] + a[11] * b[11] + a[15] * b[15] + a[19] * b[19];
+    s0 += s2;
+    s1 += s3;
+    s0 + s1
+}
+
+#[inline(always)]
+fn dot64_f32(a: &[f32; 64], b: &[f32; 64]) -> f64 {
+    let mut acc = [0.0f32; 8];
+    let mut i = 0usize;
+    while i < 64 {
+        acc[0] += a[i] * b[i];
+        acc[1] += a[i + 1] * b[i + 1];
+        acc[2] += a[i + 2] * b[i + 2];
+        acc[3] += a[i + 3] * b[i + 3];
+        acc[4] += a[i + 4] * b[i + 4];
+        acc[5] += a[i + 5] * b[i + 5];
+        acc[6] += a[i + 6] * b[i + 6];
+        acc[7] += a[i + 7] * b[i + 7];
+        i += 8;
+    }
+    ((acc[0] + acc[4]) + (acc[1] + acc[5]) + (acc[2] + acc[6]) + (acc[3] + acc[7])) as f64
 }
 
 #[inline]
@@ -1819,71 +1879,159 @@ fn forward_row_step<const HAS_EMIT: bool, const COLLECT_ALL_LY: bool>(
             (0.0, 0.0, 0.0, 0.0)
         };
 
-        for j in jb_lo..=jb_hi {
-            let use_left = j == jb_lo && need_left_block;
-            let s_ep_diag = if use_left { s_ep_left } else { s_ep_same };
-            let s_p_diag = if use_left { s_p_left } else { s_p_same };
+            let sep_em = sx * s_ep_same * p.enter_m;
+            let sep_ebx = sx * s_ep_same * p.enter_bx;
+            let sp_mm = s_p_same * p.m_to_m;
+            let sp_ie = s_p_same * p.indel_exit;
+            let sp_bye = s_p_same * p.by_exit;
+            let sp_md = s_p_same * p.m_to_d;
+            let sp_ix = s_p_same * p.indel_ext;
+            let sp_mbx = s_p_same * p.m_to_bx;
+            let sp_bxx = s_p_same * p.bx_ext;
 
-            let cur_m = if j >= 1 {
-                let mut acc = sx * (e_pre_m[j - 1] * s_ep_diag) * p.enter_m;
-                if has_prev && (j - 1) >= p_lo && (j - 1) <= p_hi {
-                    let pd = (j - 1 - p_base_j) * NB;
-                    let pm = prev_slice[pd + BM];
-                    let pdel = prev_slice[pd + BD];
-                    let pi = if j > 1 { prev_slice[pd + BI] } else { 0.0 };
-                    let pby = prev_slice[pd + BBY];
-                    acc += s_p_diag
-                        * (pm * p.m_to_m + (pdel + pi) * p.indel_exit + pby * p.by_exit);
-                }
-                if HAS_EMIT {
-                    acc * emit_hom[e_prev_base + (j - 1 - e_prev_lo)]
-                } else {
-                    acc
-                }
-            } else {
-                0.0
-            };
+            let fast_interior = HAS_EMIT
+                && !COLLECT_ALL_LY
+                && has_prev
+                && i < lx
+                && jb_lo > c_lo
+                && jb_lo >= p_lo + 1
+                && jb_hi <= p_hi
+                && jb_hi < ly;
 
-            let mut cur_d = 0.0;
-            let mut cur_bx = sx * (e_pre_m[j] * s_ep_same) * p.enter_bx;
-            if has_prev && j >= p_lo && j <= p_hi {
+            let loop_start = if fast_interior {
+                // Process jb_lo alone (handles `need_left_block` once)
+                let j = jb_lo;
+                let s_ep_diag = if need_left_block { s_ep_left } else { s_ep_same };
+                let s_p_diag = if need_left_block { s_p_left } else { s_p_same };
+                let pd = (j - 1 - p_base_j) * NB;
+                let pi = if j > 1 { prev_slice[pd + BI] } else { 0.0 };
+                let acc = sx * (e_pre_m[j - 1] * s_ep_diag) * p.enter_m
+                    + s_p_diag
+                        * (prev_slice[pd + BM] * p.m_to_m
+                            + (prev_slice[pd + BD] + pi) * p.indel_exit
+                            + prev_slice[pd + BBY] * p.by_exit);
+                let cur_m = acc * emit_hom[e_prev_base + (j - 1 - e_prev_lo)];
                 let ps = (j - p_base_j) * NB;
                 let pm = prev_slice[ps + BM] * s_p_same;
                 let pdel = prev_slice[ps + BD] * s_p_same;
                 let pbx = prev_slice[ps + BBX] * s_p_same;
-                cur_d = pm * p.m_to_d + pdel * p.indel_ext;
-                cur_bx += pm * p.m_to_bx + pbx * p.bx_ext;
-            }
-
-            let cur_i = if i < lx && j > c_lo && j < ly {
-                hor_m * p.m_to_i + hor_i * p.indel_ext
+                let cur_d = pm * p.m_to_d + pdel * p.indel_ext;
+                let cur_bx = sx * (e_pre_m[j] * s_ep_same) * p.enter_bx
+                    + pm * p.m_to_bx
+                    + pbx * p.bx_ext;
+                let cur_i = hor_m * p.m_to_i + hor_i * p.indel_ext;
+                let cur_by = (hor_bx * bx_to_by_w + hor_by * p.by_ext)
+                    * emit_coarse[e_prev_base + (j - 1 - e_prev_lo)];
+                let out_off = (j - c_base_j) * NB;
+                cur_slice[out_off + BM] = cur_m;
+                cur_slice[out_off + BD] = cur_d;
+                cur_slice[out_off + BI] = cur_i;
+                cur_slice[out_off + BBX] = cur_bx;
+                cur_slice[out_off + BBY] = cur_by;
+                hor_m = cur_m;
+                hor_i = cur_i;
+                hor_bx = cur_bx;
+                hor_by = cur_by;
+                jb_lo + 1
             } else {
-                0.0
+                jb_lo
             };
 
-            let cur_by = if j > c_lo {
-                let raw_by = hor_bx * bx_to_by_w + hor_by * p.by_ext;
-                if HAS_EMIT {
-                    raw_by * emit_coarse[e_prev_base + (j - 1 - e_prev_lo)]
-                } else {
-                    raw_by
+            if fast_interior {
+                for j in loop_start..=jb_hi {
+                    let pd = (j - 1 - p_base_j) * NB;
+                    let e_off = e_prev_base + (j - 1 - e_prev_lo);
+                    let cur_m = (e_pre_m[j - 1] * sep_em
+                        + prev_slice[pd + BM] * sp_mm
+                        + (prev_slice[pd + BD] + prev_slice[pd + BI]) * sp_ie
+                        + prev_slice[pd + BBY] * sp_bye)
+                        * emit_hom[e_off];
+                    let ps = (j - p_base_j) * NB;
+                    let pm = prev_slice[ps + BM];
+                    let cur_d = pm * sp_md + prev_slice[ps + BD] * sp_ix;
+                    let cur_bx =
+                        e_pre_m[j] * sep_ebx + pm * sp_mbx + prev_slice[ps + BBX] * sp_bxx;
+                    let cur_i = hor_m * p.m_to_i + hor_i * p.indel_ext;
+                    let cur_by =
+                        (hor_bx * bx_to_by_w + hor_by * p.by_ext) * emit_coarse[e_off];
+                    let out_off = (j - c_base_j) * NB;
+                    cur_slice[out_off + BM] = cur_m;
+                    cur_slice[out_off + BD] = cur_d;
+                    cur_slice[out_off + BI] = cur_i;
+                    cur_slice[out_off + BBX] = cur_bx;
+                    cur_slice[out_off + BBY] = cur_by;
+                    hor_m = cur_m;
+                    hor_i = cur_i;
+                    hor_bx = cur_bx;
+                    hor_by = cur_by;
                 }
             } else {
-                0.0
-            };
+                for j in loop_start..=jb_hi {
+                    let use_left = j == jb_lo && need_left_block;
+                    let s_ep_diag = if use_left { s_ep_left } else { s_ep_same };
+                    let s_p_diag = if use_left { s_p_left } else { s_p_same };
 
-            let out_off = (j - c_base_j) * NB;
-            cur_slice[out_off + BM] = cur_m;
-            cur_slice[out_off + BD] = cur_d;
-            cur_slice[out_off + BI] = cur_i;
-            cur_slice[out_off + BBX] = cur_bx;
-            cur_slice[out_off + BBY] = cur_by;
+                    let cur_m = if j >= 1 {
+                        let mut acc = sx * (e_pre_m[j - 1] * s_ep_diag) * p.enter_m;
+                        if has_prev && (j - 1) >= p_lo && (j - 1) <= p_hi {
+                            let pd = (j - 1 - p_base_j) * NB;
+                            let pm = prev_slice[pd + BM];
+                            let pdel = prev_slice[pd + BD];
+                            let pi = if j > 1 { prev_slice[pd + BI] } else { 0.0 };
+                            let pby = prev_slice[pd + BBY];
+                            acc += s_p_diag
+                                * (pm * p.m_to_m + (pdel + pi) * p.indel_exit + pby * p.by_exit);
+                        }
+                        if HAS_EMIT {
+                            acc * emit_hom[e_prev_base + (j - 1 - e_prev_lo)]
+                        } else {
+                            acc
+                        }
+                    } else {
+                        0.0
+                    };
 
-            hor_m = cur_m;
-            hor_i = cur_i;
-            hor_bx = cur_bx;
-            hor_by = cur_by;
-        }
+                    let mut cur_d = 0.0;
+                    let mut cur_bx = sx * (e_pre_m[j] * s_ep_same) * p.enter_bx;
+                    if has_prev && j >= p_lo && j <= p_hi {
+                        let ps = (j - p_base_j) * NB;
+                        let pm = prev_slice[ps + BM] * s_p_same;
+                        let pdel = prev_slice[ps + BD] * s_p_same;
+                        let pbx = prev_slice[ps + BBX] * s_p_same;
+                        cur_d = pm * p.m_to_d + pdel * p.indel_ext;
+                        cur_bx += pm * p.m_to_bx + pbx * p.bx_ext;
+                    }
+
+                    let cur_i = if i < lx && j > c_lo && j < ly {
+                        hor_m * p.m_to_i + hor_i * p.indel_ext
+                    } else {
+                        0.0
+                    };
+
+                    let cur_by = if j > c_lo {
+                        let raw_by = hor_bx * bx_to_by_w + hor_by * p.by_ext;
+                        if HAS_EMIT {
+                            raw_by * emit_coarse[e_prev_base + (j - 1 - e_prev_lo)]
+                        } else {
+                            raw_by
+                        }
+                    } else {
+                        0.0
+                    };
+
+                    let out_off = (j - c_base_j) * NB;
+                    cur_slice[out_off + BM] = cur_m;
+                    cur_slice[out_off + BD] = cur_d;
+                    cur_slice[out_off + BI] = cur_i;
+                    cur_slice[out_off + BBX] = cur_bx;
+                    cur_slice[out_off + BBY] = cur_by;
+
+                    hor_m = cur_m;
+                    hor_i = cur_i;
+                    hor_bx = cur_bx;
+                    hor_by = cur_by;
+                }
+            }
 
         let blk_lo = (jb_lo - c_base_j) * NB;
         let blk_hi = (jb_hi - c_base_j + 1) * NB;
@@ -2063,6 +2211,16 @@ pub fn compute_ln_path_partition_vec(
     regime: TransducerRegime,
     prior_mean_len: f64,
 ) -> Vec<f64> {
+    compute_ln_path_partition_vec_cutoff(lx, max_ly, regime, prior_mean_len, 96)
+}
+
+fn compute_ln_path_partition_vec_cutoff(
+    lx: usize,
+    max_ly: usize,
+    regime: TransducerRegime,
+    prior_mean_len: f64,
+    cutoff_bits: i32,
+) -> Vec<f64> {
     assert!(lx >= 1, "Transducer requires Lx >= 1");
     if lx <= 64 || max_ly <= 64 {
         return compute_ln_path_partition_vec_2d_exact(lx, max_ly, regime, prior_mean_len);
@@ -2105,7 +2263,7 @@ pub fn compute_ln_path_partition_vec(
             if peak_prev == ZERO_EXP {
                 break;
             }
-            let cutoff = peak_prev - 96;
+            let cutoff = peak_prev - cutoff_bits;
             let mut first_b = pb_hi;
             let mut last_b = pb_lo;
             let mut found = false;
@@ -2333,7 +2491,7 @@ pub fn compute_ln_path_partition_vec(
             }
 
             if ((has_prev && b > prev_last_b + 2) || (!has_prev && b > 2))
-                && (c_exp == ZERO_EXP || (row_peak_exp != ZERO_EXP && c_exp < row_peak_exp - 96)) {
+                && (c_exp == ZERO_EXP || (row_peak_exp != ZERO_EXP && c_exp < row_peak_exp - cutoff_bits)) {
                     break;
                 }
         }
@@ -2420,16 +2578,16 @@ pub fn compute_ln_path_partition(
         }
     };
     let hint = COHORT_MAX_LY_HINT.load(Ordering::Relaxed);
-    let target_max = (ly + 64).max(hint + 16).max(prev_len * 2);
+    let target_max = (ly + 128).max(lx + 128).max(hint + 16).max(prev_len * 2);
     let computed = compute_ln_path_partition_vec(lx, target_max, regime, prior_mean_len);
     let ans = computed[ly];
     {
         let mut guard = cache.write().unwrap();
         let replace = guard.get(&key).is_none_or(|v| v.len() <= ly);
         if replace {
-            // Bound per-shard memory (~4 MiB = 524,288 f64s per shard, ~256 MiB across all 64 shards)
+            // Bound per-shard memory (~1 MiB = 131,072 f64s per shard, ~64 MiB across all 64 shards)
             let cur_elems: usize = guard.values().map(|v| v.len()).sum();
-            if cur_elems + computed.len() > 524_288 && guard.len() >= 4 {
+            if cur_elems + computed.len() > 131_072 && guard.len() >= 4 {
                 let target_keep = guard.len() / 2;
                 let keys_to_drop: Vec<(usize, u64, u64)> =
                     guard.keys().take(guard.len() - target_keep).copied().collect();
@@ -2443,6 +2601,112 @@ pub fn compute_ln_path_partition(
         }
     }
     ans
+}
+
+const TRANSDUCER_LX_GRID: [usize; 28] = [
+    16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
+    1536, 2048, 3072, 4096, 6144, 8192, 16384,
+];
+
+type FastPathShard = (RwLock<HashMap<(usize, u64, u64), Vec<f64>>>, Mutex<()>);
+static FAST_PATH_PART_SHARDS: OnceLock<Vec<FastPathShard>> = OnceLock::new();
+
+#[inline]
+fn get_fast_path_part_shards() -> &'static [FastPathShard] {
+    FAST_PATH_PART_SHARDS
+        .get_or_init(|| {
+            (0..PATH_PART_SHARDS_COUNT)
+                .map(|_| (RwLock::new(HashMap::new()), Mutex::new(())))
+                .collect()
+        })
+        .as_slice()
+}
+
+fn compute_ln_path_partition_fast_point(
+    lx_grid: usize,
+    ly: usize,
+    regime: TransducerRegime,
+    prior_mean_len: f64,
+) -> f64 {
+    let t_bits = regime.t_primary.to_bits();
+    let pml_bits = prior_mean_len.to_bits();
+    let key = (lx_grid, t_bits, pml_bits);
+    let (ref map_lock, ref build_mux) =
+        get_fast_path_part_shards()[path_part_shard_idx(lx_grid, t_bits, pml_bits)];
+    {
+        let guard = map_lock.read().unwrap();
+        if let Some(vec) = guard.get(&key) {
+            if ly < vec.len() {
+                return vec[ly];
+            }
+        }
+    }
+    let _bguard = build_mux.lock().unwrap();
+    let prev_len = {
+        let guard = map_lock.read().unwrap();
+        if let Some(vec) = guard.get(&key) {
+            if ly < vec.len() {
+                return vec[ly];
+            }
+            vec.len()
+        } else {
+            0
+        }
+    };
+    let min_cap = if lx_grid <= 64 { 512 } else { 2048 };
+    let target_max = (ly + 128).max(lx_grid + 256).max(min_cap).max(prev_len * 2);
+    let computed =
+        compute_ln_path_partition_vec_cutoff(lx_grid, target_max, regime, prior_mean_len, 32);
+    let ans = computed[ly];
+    let mut guard = map_lock.write().unwrap();
+    if guard.get(&key).is_none_or(|v| v.len() <= ly) {
+        let cur_elems: usize = guard.values().map(|v| v.len()).sum();
+        if cur_elems + computed.len() > 262_144 && guard.len() >= 4 {
+            let target_keep = guard.len() / 2;
+            let keys_to_drop: Vec<(usize, u64, u64)> =
+                guard.keys().take(guard.len() - target_keep).copied().collect();
+            for k_drop in keys_to_drop {
+                guard.remove(&k_drop);
+            }
+        }
+        guard.insert(key, computed);
+    }
+    ans
+}
+
+/// Kraft-conservative two-regime geometric-grid interpolation of `\ln P_len(L_Y | L_X; regime)`
+/// for fast search bracket scoring (`Z_approx >= Z_exact` across arbitrary `(lx, ly)`).
+#[inline]
+pub fn compute_ln_path_partition_fast_kraft(
+    lx: usize,
+    ly: usize,
+    regime: TransducerRegime,
+    prior_mean_len: f64,
+) -> f64 {
+    if lx <= 16 {
+        return compute_ln_path_partition_fast_point(lx, ly, regime, prior_mean_len);
+    }
+    let (lx0, lx1) = if lx > 16_384 {
+        let lo = (lx / 2_048) * 2_048;
+        (lo, lo + 2_048)
+    } else {
+        let idx = TRANSDUCER_LX_GRID.partition_point(|&g| g < lx);
+        if TRANSDUCER_LX_GRID[idx] == lx {
+            return compute_ln_path_partition_fast_point(lx, ly, regime, prior_mean_len);
+        }
+        (TRANSDUCER_LX_GRID[idx - 1], TRANSDUCER_LX_GRID[idx])
+    };
+    let d0 = lx - lx0;
+    let d1 = lx1 - lx;
+    let t = (d0 as f64) / ((lx1 - lx0) as f64);
+    let (ly0, ly1) = if ly > d0 + 4 && ly.saturating_mul(2) >= lx {
+        (ly - d0, ly + d1)
+    } else {
+        (ly, ly)
+    };
+    let z0 = compute_ln_path_partition_fast_point(lx0, ly0, regime, prior_mean_len);
+    let z1 = compute_ln_path_partition_fast_point(lx1, ly1, regime, prior_mean_len);
+    (1.0 - t) * z0 + t * z1 + 0.05
 }
 
 /// Record the cohort maximum sequence length hint and prewarm path partitions in parallel for long cohorts.
@@ -2490,6 +2754,9 @@ pub struct GlobalRegimeTables {
     pub copulas: Vec<Vec<f64>>,
     pub ln_r_bases: Vec<Vec<f64>>,
     pub copulas_coarse: Vec<Vec<f64>>,
+    pub sense_to_aa: Vec<u8>,
+    pub copulas_coarse_aa: Vec<[[f64; 20]; 20]>,
+    pub copulas_f32: Vec<Vec<[f32; 64]>>,
     r_pow_locks: Vec<OnceLock<Vec<f64>>>,
 }
 
@@ -2502,11 +2769,46 @@ impl GlobalRegimeTables {
         let mut copulas = Vec::with_capacity(n_reg);
         let mut ln_r_bases = Vec::with_capacity(n_reg);
         let mut copulas_coarse = Vec::with_capacity(n_reg);
+        let is_codon_fast = mode == SeqMode::Codon && k_alpha <= 64;
+        let sense_to_aa = if is_codon_fast {
+            gc.sense_to_aa.clone()
+        } else {
+            Vec::new()
+        };
+        let mut copulas_coarse_aa = if is_codon_fast {
+            Vec::with_capacity(n_reg)
+        } else {
+            Vec::new()
+        };
+        let mut copulas_f32 = if is_codon_fast {
+            Vec::with_capacity(n_reg)
+        } else {
+            Vec::new()
+        };
         for &reg in &regimes {
             let cop = build_copula_ratio_matrix(mode, reg, &bg_pi, gc);
             let ln_r: Vec<f64> = cop.iter().map(|&v| v.max(1e-300).ln()).collect();
             let cop_c =
                 build_copula_ratio_matrix(mode, coarse_regime_for(mode, reg), &bg_pi, gc);
+            if is_codon_fast {
+                let mut c_aa = [[0.0f64; 20]; 20];
+                for ax in 0..20 {
+                    let rx = gc.aa_to_senses[ax][0] as usize;
+                    for az in 0..20 {
+                        let rz = gc.aa_to_senses[az][0] as usize;
+                        c_aa[ax][az] = cop_c[rx * k_alpha + rz];
+                    }
+                }
+                copulas_coarse_aa.push(c_aa);
+
+                let mut f32_rows = vec![[0.0f32; 64]; k_alpha];
+                for xi in 0..k_alpha {
+                    for z in 0..k_alpha {
+                        f32_rows[xi][z] = cop[xi * k_alpha + z] as f32;
+                    }
+                }
+                copulas_f32.push(f32_rows);
+            }
             copulas.push(cop);
             ln_r_bases.push(ln_r);
             copulas_coarse.push(cop_c);
@@ -2523,6 +2825,9 @@ impl GlobalRegimeTables {
             copulas,
             ln_r_bases,
             copulas_coarse,
+            sense_to_aa,
+            copulas_coarse_aa,
+            copulas_f32,
             r_pow_locks,
         }
     }
@@ -2609,7 +2914,12 @@ pub struct PreparedSeq {
     pub aa_proj: Vec<u8>,
     /// Sorted by `(key, pos)`: `(seed_key, start_pos, span, weight)`.
     pub seeds: Vec<(u32, u32, u8, f32)>,
+    pub m0_aa: Vec<[f64; 20]>,
+    pub m0_aa_f32: Vec<[f32; 20]>,
+    pub m0_f32: Vec<[f32; 64]>,
     local_coarse_locks: Vec<OnceLock<Vec<f64>>>,
+    local_coarse_aa_locks: Vec<OnceLock<Vec<[f64; 20]>>>,
+    local_coarse_aa_f32_locks: Vec<OnceLock<Vec<[f32; 20]>>>,
     inv_z_q0_locks: Vec<OnceLock<Vec<f64>>>,
 }
 
@@ -2820,6 +3130,14 @@ fn extract_filtered_seeds(
 
 impl PreparedSeq {
     pub fn new(seq: EncodedSeq, gc: &GeneticCode) -> Self {
+        Self::build_internal(seq, gc, true)
+    }
+
+    pub fn new_without_seeds(seq: EncodedSeq, gc: &GeneticCode) -> Self {
+        Self::build_internal(seq, gc, false)
+    }
+
+    fn build_internal(seq: EncodedSeq, gc: &GeneticCode, with_seeds: bool) -> Self {
         let bg_pi = default_background_pi(seq.mode, gc);
         let prof = SingleSeqNullProfile::compute_with_masks(
             &seq.tokens,
@@ -2831,12 +3149,44 @@ impl PreparedSeq {
         let qx = quantize_repeats(&prof.ref_repeat_weight);
         let qy = quantize_repeats(&prof.site_repeat_weight);
         let aa_proj = seq.sym_proj.clone();
-        let seeds = extract_filtered_seeds(&seq, &aa_proj, &prof, gc);
+        let seeds = if with_seeds {
+            extract_filtered_seeds(&seq, &aa_proj, &prof, gc)
+        } else {
+            Vec::new()
+        };
         let n_reg = candidate_regimes(seq.mode).len();
+        let k_alpha = seq.alphabet_size();
+        let (m0_aa, m0_aa_f32, m0_f32) = if seq.mode == SeqMode::Codon && k_alpha <= 64 {
+            let l = seq.len();
+            let mut aa_vec = vec![[0.0f64; 20]; l];
+            let mut aa_f32_vec = vec![[0.0f32; 20]; l];
+            let mut f32_vec = vec![[0.0f32; 64]; l];
+            for j in 0..l {
+                let src = &prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
+                let dst_aa = &mut aa_vec[j];
+                let dst_aa_f32 = &mut aa_f32_vec[j];
+                let dst_f32 = &mut f32_vec[j];
+                for s in 0..k_alpha {
+                    let v = src[s];
+                    dst_aa[gc.sense_to_aa[s] as usize] += v;
+                    dst_f32[s] = v as f32;
+                }
+                for a in 0..20 {
+                    dst_aa_f32[a] = dst_aa[a] as f32;
+                }
+            }
+            (aa_vec, aa_f32_vec, f32_vec)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
         let mut local_coarse_locks = Vec::with_capacity(n_reg);
+        let mut local_coarse_aa_locks = Vec::with_capacity(n_reg);
+        let mut local_coarse_aa_f32_locks = Vec::with_capacity(n_reg);
         let mut inv_z_q0_locks = Vec::with_capacity(n_reg);
         for _ in 0..n_reg {
             local_coarse_locks.push(OnceLock::new());
+            local_coarse_aa_locks.push(OnceLock::new());
+            local_coarse_aa_f32_locks.push(OnceLock::new());
             inv_z_q0_locks.push(OnceLock::new());
         }
         Self {
@@ -2847,7 +3197,12 @@ impl PreparedSeq {
             qy,
             aa_proj,
             seeds,
+            m0_aa,
+            m0_aa_f32,
+            m0_f32,
             local_coarse_locks,
+            local_coarse_aa_locks,
+            local_coarse_aa_f32_locks,
             inv_z_q0_locks,
         }
     }
@@ -2857,6 +3212,110 @@ impl PreparedSeq {
         self.local_coarse_locks[reg_idx]
             .get_or_init(|| {
                 precompute_local_coarse_tilts(&self.seq, &tables.copulas_coarse[reg_idx], 8)
+            })
+            .as_slice()
+    }
+
+    #[inline]
+    pub fn get_local_coarse_aa(&self, reg_idx: usize, tables: &GlobalRegimeTables) -> &[[f64; 20]] {
+        self.local_coarse_aa_locks[reg_idx]
+            .get_or_init(|| {
+                let lx = self.seq.len();
+                if lx == 0 || tables.copulas_coarse_aa.is_empty() {
+                    return Vec::new();
+                }
+                let k_alpha = self.seq.alphabet_size();
+                let full_mask: u64 = if k_alpha >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << k_alpha) - 1
+                };
+                let cop_aa = &tables.copulas_coarse_aa[reg_idx];
+                let s2aa = &tables.sense_to_aa;
+                let span = 16usize;
+                let mut out = vec![[1.0f64; 20]; lx];
+                let mut run_sum = [0.0f64; 20];
+                let mut valid_cnt = 0usize;
+
+                let update_pos = |pos: usize, add: bool, sum_buf: &mut [f64; 20], vcnt: &mut usize| {
+                    let xm = self.seq.ambig_masks[pos];
+                    if xm == full_mask {
+                        return;
+                    }
+                    let sign = if add {
+                        *vcnt += 1;
+                        1.0f64
+                    } else {
+                        *vcnt = vcnt.saturating_sub(1);
+                        -1.0f64
+                    };
+                    let mc = xm.count_ones();
+                    if mc == 1 {
+                        let ax = s2aa[self.seq.tokens[pos] as usize] as usize;
+                        let r_row = &cop_aa[ax];
+                        for z in 0..20 {
+                            sum_buf[z] += sign * r_row[z];
+                        }
+                    } else {
+                        let scale = sign / (mc as f64);
+                        let mut mm = xm;
+                        while mm != 0 {
+                            let xu = mm.trailing_zeros() as usize;
+                            mm &= mm - 1;
+                            let r_row = &cop_aa[s2aa[xu] as usize];
+                            for z in 0..20 {
+                                sum_buf[z] += scale * r_row[z];
+                            }
+                        }
+                    }
+                };
+
+                for i in 0..lx {
+                    if i.is_multiple_of(256) {
+                        run_sum.fill(0.0);
+                        valid_cnt = 0;
+                        let lo = i.saturating_sub(span);
+                        for pos in lo..=i {
+                            update_pos(pos, true, &mut run_sum, &mut valid_cnt);
+                        }
+                    } else {
+                        if i > span {
+                            update_pos(i - span - 1, false, &mut run_sum, &mut valid_cnt);
+                        }
+                        update_pos(i, true, &mut run_sum, &mut valid_cnt);
+                    }
+                    if valid_cnt == 0 {
+                        out[i] = [1.0f64; 20];
+                    } else {
+                        let inv_w = 1.0 / (valid_cnt as f64);
+                        for z in 0..20 {
+                            out[i][z] = (run_sum[z] * inv_w).max(0.0);
+                        }
+                    }
+                }
+                out
+            })
+            .as_slice()
+    }
+
+    #[inline]
+    pub fn get_local_coarse_aa_f32(
+        &self,
+        reg_idx: usize,
+        tables: &GlobalRegimeTables,
+    ) -> &[[f32; 20]] {
+        self.local_coarse_aa_f32_locks[reg_idx]
+            .get_or_init(|| {
+                self.get_local_coarse_aa(reg_idx, tables)
+                    .iter()
+                    .map(|row| {
+                        let mut out = [0.0f32; 20];
+                        for a in 0..20 {
+                            out[a] = row[a] as f32;
+                        }
+                        out
+                    })
+                    .collect()
             })
             .as_slice()
     }
@@ -2891,12 +3350,23 @@ impl PreparedSeq {
         self.qx = Vec::new();
         self.qy = Vec::new();
         self.seeds = Vec::new();
+        self.m0_aa = Vec::new();
+        self.m0_aa_f32 = Vec::new();
+        self.m0_f32 = Vec::new();
         self.local_coarse_locks = Vec::new();
+        self.local_coarse_aa_locks = Vec::new();
+        self.local_coarse_aa_f32_locks = Vec::new();
         self.inv_z_q0_locks = Vec::new();
     }
 
     pub fn reset_regime_locks(&mut self) {
         for lock in &mut self.local_coarse_locks {
+            let _ = lock.take();
+        }
+        for lock in &mut self.local_coarse_aa_locks {
+            let _ = lock.take();
+        }
+        for lock in &mut self.local_coarse_aa_f32_locks {
             let _ = lock.take();
         }
         for lock in &mut self.inv_z_q0_locks {
@@ -3451,6 +3921,460 @@ pub fn build_anchor_corridor(
     }
 }
 
+/// Build an adaptive banded corridor directly from external colinear `(idx_x, idx_y)` seed hints
+/// (e.g. from Stage-1 6-frame biophysical `aa6` chaining when nucleotide seeds are saturated).
+pub fn build_corridor_from_seed_hints(
+    lx: usize,
+    ly: usize,
+    mode: SeqMode,
+    hints: &[(usize, usize)],
+) -> CorridorBounds {
+    if lx == 0 || ly == 0 || lx.max(ly) <= 96 {
+        return CorridorBounds::full(lx, ly);
+    }
+    let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(hints.len());
+    for &(ax, ay) in hints {
+        if ax < lx && ay < ly && anchors.last().is_none_or(|&(px_a, py_a)| ax > px_a && ay > py_a)
+        {
+            anchors.push((ax, ay));
+        }
+    }
+    if anchors.len() < 2 {
+        return unanchored_corridor(lx, ly);
+    }
+    let w_pad: usize = match mode {
+        SeqMode::Hybrid => 8,
+        SeqMode::Dna => 24,
+        SeqMode::Codon | SeqMode::Protein => 8,
+    };
+    let wf_extra: usize = match mode {
+        SeqMode::Hybrid => 12,
+        SeqMode::Dna => 32,
+        SeqMode::Codon | SeqMode::Protein => 12,
+    };
+    let max_wg: usize = if mode == SeqMode::Hybrid { 192 } else { 384 };
+    let mut raw_lo = vec![ly; lx + 1];
+    let mut raw_hi = vec![0usize; lx + 1];
+    let mut mark_row = |i: usize, lo: usize, hi: usize| {
+        raw_lo[i] = raw_lo[i].min(lo.min(ly));
+        raw_hi[i] = raw_hi[i].max(hi.min(ly));
+    };
+
+    let (i0, j0) = anchors[0];
+    let diag0 = (j0 as isize) - (i0 as isize);
+    let wf = (w_pad + wf_extra) as isize;
+    mark_row(0, 0, (j0 + 1 + w_pad + wf_extra).min(ly));
+    for i in 0..=(i0 + 1).min(lx) {
+        let center = (i as isize) + diag0;
+        let lo = (center - wf).max(0) as usize;
+        let hi = (center + wf).clamp(0, ly as isize) as usize;
+        mark_row(i, lo, hi);
+    }
+
+    for r in 0..(anchors.len() - 1) {
+        let (ia, ja) = anchors[r];
+        let (ib, jb) = anchors[r + 1];
+        let di = ib - ia;
+        let dj = jb - ja;
+        let drift = di.abs_diff(dj);
+        let wg = (w_pad + drift / 2 + (wf_extra / 3)).min(max_wg) as isize;
+        let seg_lo_clamp = ja.saturating_sub(w_pad);
+        let seg_hi_clamp = (jb + w_pad).min(ly);
+        for i in ia..=(ib + 1).min(lx) {
+            let center = (ja + (i.saturating_sub(ia)) * dj / di.max(1)) as isize;
+            let lo = ((center - wg).max(0) as usize).max(seg_lo_clamp);
+            let hi = ((center + wg).clamp(0, ly as isize) as usize).min(seg_hi_clamp);
+            mark_row(i, lo, hi);
+        }
+    }
+
+    let (ilast, jlast) = *anchors.last().unwrap();
+    let diag_last = (jlast as isize) - (ilast as isize);
+    for i in ilast..=lx {
+        let center = (i as isize) + diag_last;
+        let lo = (center - wf).max(0) as usize;
+        let hi = (center + wf).clamp(0, ly as isize) as usize;
+        mark_row(i, lo, hi);
+    }
+    mark_row(lx, jlast.saturating_sub(w_pad), ly);
+
+    CorridorBounds::from_bounds(
+        lx,
+        ly,
+        raw_lo,
+        raw_hi,
+        false,
+        true,
+        anchors.len(),
+        0.25,
+        0.80,
+        0.85,
+    )
+}
+
+/// Build a narrow token-level corridor from colinear seed hints while measuring empirical
+/// primary & synonymous divergence directly along the hinted diagonal segments.
+pub fn build_corridor_from_seed_hints_prepared(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    hints: &[(usize, usize)],
+) -> CorridorBounds {
+    let lx = px.seq.len();
+    let ly = py.seq.len();
+    let mode = px.seq.mode;
+    if lx == 0 || ly == 0 || lx.max(ly) <= 24 {
+        return CorridorBounds::full(lx, ly);
+    }
+    let mut anchors: Vec<(usize, usize)> = Vec::with_capacity(hints.len());
+    for &(ax, ay) in hints {
+        if ax < lx && ay < ly && anchors.last().is_none_or(|&(px_a, py_a)| ax > px_a && ay > py_a)
+        {
+            anchors.push((ax, ay));
+        }
+    }
+    if anchors.is_empty() {
+        return unanchored_corridor(lx, ly);
+    }
+    if anchors.len() == 1 {
+        let (i0, j0) = anchors[0];
+        let diag0 = (j0 as isize) - (i0 as isize);
+        let k_lim: u8 = if mode.is_dna_alphabet() { 4 } else { 20 };
+        let i_min = (0isize.max(-diag0)) as usize;
+        let i_max = lx.min(((ly as isize) - diag0).max(0) as usize);
+        let ov = i_max.saturating_sub(i_min);
+        let step = (ov / 32).max(1);
+        let mut aa_tot = 0usize;
+        let mut aa_mm = 0usize;
+        let mut aa_id_cod = 0usize;
+        let mut cod_mm = 0usize;
+        let mut ii = i_min;
+        while ii < i_max {
+            let jj = ((ii as isize) + diag0) as usize;
+            if px.aa_proj[ii] < k_lim && py.aa_proj[jj] < k_lim {
+                aa_tot += 1;
+                if px.aa_proj[ii] != py.aa_proj[jj] {
+                    aa_mm += 1;
+                } else if mode == SeqMode::Codon
+                    && px.seq.ambig_masks[ii].count_ones() == 1
+                    && py.seq.ambig_masks[jj].count_ones() == 1
+                {
+                    aa_id_cod += 1;
+                    if px.seq.tokens[ii] != py.seq.tokens[jj] {
+                        cod_mm += 1;
+                    }
+                }
+            }
+            ii += step;
+        }
+        let p_aa_mm = aa_mm as f64 / (aa_tot.max(1) as f64);
+        let est_aa_div = (-0.95 * (1.0 - (p_aa_mm / 0.92).min(0.88)).ln()).clamp(0.003, 2.0);
+        let est_syn_div = if mode == SeqMode::Codon {
+            if aa_id_cod >= 6 {
+                let p_syn = cod_mm as f64 / (aa_id_cod as f64);
+                (-0.85 * (1.0 - (p_syn / 0.72).min(0.92)).ln()).clamp(0.006, 6.0)
+            } else {
+                (3.0 * est_aa_div).clamp(0.006, 6.0)
+            }
+        } else {
+            est_aa_div
+        };
+        let est_f_shared = (2.0 * (ov as f64) / ((lx + ly) as f64)).clamp(0.05, 1.0);
+        let half_w: isize = if mode == SeqMode::Hybrid { 24 } else { 12 };
+        let mut raw_lo = vec![ly; lx + 1];
+        let mut raw_hi = vec![0usize; lx + 1];
+        raw_lo[0] = 0;
+        raw_hi[0] = ((diag0 + half_w).max(0) as usize).min(ly);
+        for i in 1..=lx {
+            let center = (i as isize) + diag0;
+            raw_lo[i] = (center - half_w).max(0).min(ly as isize) as usize;
+            raw_hi[i] = (center + half_w).clamp(0, ly as isize) as usize;
+        }
+        return CorridorBounds::from_bounds(
+            lx,
+            ly,
+            raw_lo,
+            raw_hi,
+            false,
+            true,
+            aa_tot.max(1),
+            est_aa_div,
+            est_syn_div,
+            est_f_shared,
+        );
+    }
+
+    let k_lim: u8 = if mode.is_dna_alphabet() { 4 } else { 20 };
+    let mut aa_tot = 0usize;
+    let mut aa_mm = 0usize;
+    let mut aa_id_cod = 0usize;
+    let mut cod_mm = 0usize;
+
+    let mut sample_pair = |ax: usize, ay: usize| {
+        if px.aa_proj[ax] >= k_lim || py.aa_proj[ay] >= k_lim {
+            return;
+        }
+        aa_tot += 1;
+        if px.aa_proj[ax] != py.aa_proj[ay] {
+            aa_mm += 1;
+        } else if mode == SeqMode::Codon
+            && px.seq.ambig_masks[ax].count_ones() == 1
+            && py.seq.ambig_masks[ay].count_ones() == 1
+        {
+            aa_id_cod += 1;
+            if px.seq.tokens[ax] != py.seq.tokens[ay] {
+                cod_mm += 1;
+            }
+        }
+    };
+
+    let mut est_aligned = 0usize;
+    for idx in 0..anchors.len() {
+        let (ax, ay) = anchors[idx];
+        sample_pair(ax, ay);
+        est_aligned += 1;
+        if idx + 1 < anchors.len() {
+            let (nx, ny) = anchors[idx + 1];
+            let di = nx - ax;
+            let dj = ny - ay;
+            est_aligned += di.saturating_sub(1).min(dj.saturating_sub(1));
+            if di == dj && di > 1 {
+                let step = (di / 16).max(1);
+                let mut off = 1usize;
+                while off < di {
+                    sample_pair(ax + off, ay + off);
+                    off += step;
+                }
+            }
+        }
+    }
+    let (i0, j0) = anchors[0];
+    let (ilast, jlast) = *anchors.last().unwrap();
+    est_aligned += i0.min(j0) + (lx - 1 - ilast).min(ly - 1 - jlast);
+
+    let p_aa_mm = aa_mm as f64 / (aa_tot.max(1) as f64);
+    let est_aa_div = (-0.95 * (1.0 - (p_aa_mm / 0.92).min(0.88)).ln()).clamp(0.003, 2.0);
+    let est_syn_div = if mode == SeqMode::Codon {
+        if aa_id_cod >= 6 {
+            let p_syn = cod_mm as f64 / (aa_id_cod as f64);
+            (-0.85 * (1.0 - (p_syn / 0.72).min(0.92)).ln()).clamp(0.006, 6.0)
+        } else {
+            (3.0 * est_aa_div).clamp(0.006, 6.0)
+        }
+    } else {
+        est_aa_div
+    };
+    let est_f_shared = (2.0 * (est_aligned as f64) / ((lx + ly) as f64)).clamp(0.05, 1.0);
+
+    let w_pad: usize = match mode {
+        SeqMode::Codon | SeqMode::Protein => 2,
+        SeqMode::Hybrid => 6,
+        SeqMode::Dna => 24,
+    };
+    let wf_extra: usize = if matches!(mode, SeqMode::Codon | SeqMode::Protein) {
+        4
+    } else if mode == SeqMode::Hybrid {
+        8
+    } else {
+        18
+    };
+    let max_wg: usize = match mode {
+        SeqMode::Codon | SeqMode::Protein => 96,
+        SeqMode::Hybrid => 96,
+        SeqMode::Dna => 256,
+    };
+    let mut raw_lo = vec![ly; lx + 1];
+    let mut raw_hi = vec![0usize; lx + 1];
+    let mut mark_row = |i: usize, lo: usize, hi: usize| {
+        raw_lo[i] = raw_lo[i].min(lo.min(ly));
+        raw_hi[i] = raw_hi[i].max(hi.min(ly));
+    };
+
+    let diag0 = (j0 as isize) - (i0 as isize);
+    let wf = (w_pad + wf_extra) as isize;
+    mark_row(0, 0, (j0 + 1 + w_pad + wf_extra).min(ly));
+    for i in 0..=(i0 + 1).min(lx) {
+        let center = (i as isize) + diag0;
+        let lo = (center - wf).max(0) as usize;
+        let hi = (center + wf).clamp(0, ly as isize) as usize;
+        mark_row(i, lo, hi);
+    }
+    for r in 0..(anchors.len() - 1) {
+        let (ia, ja) = anchors[r];
+        let (ib, jb) = anchors[r + 1];
+        let di = ib - ia;
+        let dj = jb - ja;
+        let drift = di.abs_diff(dj);
+        let wg = (w_pad + drift / 2 + (wf_extra / 3)).min(max_wg) as isize;
+        let seg_lo_clamp = ja.saturating_sub(w_pad + 1);
+        let seg_hi_clamp = (jb + w_pad + 1).min(ly);
+        for i in ia..=(ib + 1).min(lx) {
+            let center = (ja + (i.saturating_sub(ia)) * dj / di.max(1)) as isize;
+            let lo = ((center - wg).max(0) as usize).max(seg_lo_clamp);
+            let hi = ((center + wg).clamp(0, ly as isize) as usize).min(seg_hi_clamp);
+            mark_row(i, lo, hi);
+        }
+    }
+    let diag_last = (jlast as isize) - (ilast as isize);
+    for i in ilast..=lx {
+        let center = (i as isize) + diag_last;
+        let lo = (center - wf).max(0) as usize;
+        let hi = (center + wf).clamp(0, ly as isize) as usize;
+        mark_row(i, lo, hi);
+    }
+    mark_row(lx, jlast.saturating_sub(w_pad), ly);
+
+    CorridorBounds::from_bounds(
+        lx,
+        ly,
+        raw_lo,
+        raw_hi,
+        false,
+        true,
+        aa_tot.max(anchors.len()),
+        est_aa_div,
+        est_syn_div,
+        est_f_shared,
+    )
+}
+
+/// `N`-gap-aware corridor builder for `--self-anchor` and `--splice-targets`:
+/// When `px` or `py` contains wildcard `N`-runs (whose scaffold placeholder length may differ
+/// substantially from the true rescued exon length), discounts diagonal drift across ambiguous
+/// spans and opens the corridor across every wildcard run so flanking exons always chain.
+pub fn build_ngap_aware_corridor(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    gc: &GeneticCode,
+) -> CorridorBounds {
+    let lx = px.seq.len();
+    let ly = py.seq.len();
+    if lx == 0 || ly == 0 || lx.max(ly) <= 96 {
+        return CorridorBounds::full(lx, ly);
+    }
+    let min_ambig_run = if px.seq.mode == SeqMode::Codon { 3 } else { 9 };
+    let is_ambig_x = |i: usize| px.seq.ambig_masks[i].count_ones() > 1;
+    let is_ambig_y = |j: usize| py.seq.ambig_masks[j].count_ones() > 1;
+
+    let mut max_run_x = 0usize;
+    let mut cur = 0usize;
+    let mut pref_x = vec![0usize; lx + 1];
+    for i in 0..lx {
+        let a = usize::from(is_ambig_x(i));
+        pref_x[i + 1] = pref_x[i] + a;
+        cur = if a == 1 { cur + 1 } else { 0 };
+        max_run_x = max_run_x.max(cur);
+    }
+    let mut max_run_y = 0usize;
+    cur = 0;
+    let mut pref_y = vec![0usize; ly + 1];
+    for j in 0..ly {
+        let a = usize::from(is_ambig_y(j));
+        pref_y[j + 1] = pref_y[j] + a;
+        cur = if a == 1 { cur + 1 } else { 0 };
+        max_run_y = max_run_y.max(cur);
+    }
+    if max_run_x < min_ambig_run && max_run_y < min_ambig_run {
+        return build_anchor_corridor(px, py, gc);
+    }
+    if (lx + 1).saturating_mul(ly + 1) <= 120_000 {
+        return CorridorBounds::full(lx, ly);
+    }
+
+    // Two-pointer merge join over non-ambiguous seeds with N-discounted drift chaining
+    let sx = &px.seeds;
+    let sy = &py.seeds;
+    let mut hits: Vec<(usize, usize, u8, f32)> = Vec::new();
+    let mut ix_p = 0usize;
+    let mut iy_p = 0usize;
+    while ix_p < sx.len() && iy_p < sy.len() {
+        let kx = sx[ix_p].0;
+        let ky = sy[iy_p].0;
+        if kx < ky {
+            ix_p += 1;
+        } else if ky < kx {
+            iy_p += 1;
+        } else {
+            let mut ex = ix_p + 1;
+            while ex < sx.len() && sx[ex].0 == kx {
+                ex += 1;
+            }
+            let mut ey = iy_p + 1;
+            while ey < sy.len() && sy[ey].0 == ky {
+                ey += 1;
+            }
+            if (ex - ix_p) * (ey - iy_p) <= 64 {
+                for a in ix_p..ex {
+                    for b in iy_p..ey {
+                        hits.push((sx[a].1 as usize, sy[b].1 as usize, sx[a].2, sx[a].3));
+                    }
+                }
+            }
+            ix_p = ex;
+            iy_p = ey;
+        }
+    }
+    if hits.len() < 2 {
+        return build_anchor_corridor(px, py, gc);
+    }
+    hits.sort_unstable_by_key(|&(ix, iy, _, _)| (ix, iy));
+    hits.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+
+    let m = hits.len();
+    let mut dp = vec![0.0f64; m];
+    let mut prev = vec![usize::MAX; m];
+    let mut best_end = 0usize;
+    let mut best_score = 0.0f64;
+    for b in 0..m {
+        let (ix_b, iy_b, sp_b, w_b) = hits[b];
+        let mut best_val = w_b as f64;
+        let mut best_prev = usize::MAX;
+        let start = b.saturating_sub(512);
+        for a in start..b {
+            let (ix_a, iy_a, sp_a, _) = hits[a];
+            if ix_a < ix_b && iy_a < iy_b {
+                let di = ix_b - ix_a;
+                let dj = iy_b - iy_a;
+                let amb_x = pref_x[ix_b] - pref_x[ix_a];
+                let amb_y = pref_y[iy_b] - pref_y[iy_a];
+                let cand = if di == dj && di <= sp_a as usize {
+                    dp[a] + (di as f64) * ((w_b as f64) / (sp_b as f64))
+                } else {
+                    let raw_drift = (di as isize - dj as isize).unsigned_abs();
+                    let slack = if amb_x >= min_ambig_run || amb_y >= min_ambig_run {
+                        amb_x.max(amb_y).max(dj.min(4_000)) + 64
+                    } else {
+                        0
+                    };
+                    let eff_drift = raw_drift.saturating_sub(slack) as f64;
+                    dp[a]
+                        + (w_b as f64)
+                        - 0.08 * eff_drift
+                        - 0.004 * (raw_drift as f64)
+                        - 0.0005 * ((di + dj) as f64)
+                };
+                if cand > best_val {
+                    best_val = cand;
+                    best_prev = a;
+                }
+            }
+        }
+        dp[b] = best_val;
+        prev[b] = best_prev;
+        if best_val > best_score {
+            best_score = best_val;
+            best_end = b;
+        }
+    }
+    let mut chain = Vec::new();
+    let mut cur_idx = best_end;
+    while cur_idx != usize::MAX {
+        chain.push((hits[cur_idx].0, hits[cur_idx].1));
+        cur_idx = prev[cur_idx];
+    }
+    chain.reverse();
+    build_corridor_from_seed_hints_prepared(px, py, &chain)
+}
+
 /// Exact linear-space block-scaled path partition function restricted to a fixed `CorridorBounds`.
 pub fn compute_ln_path_partition_corridor(
     lx: usize,
@@ -3551,8 +4475,9 @@ struct FbWorkspace {
     ln_coarse_x: Vec<f64>,
     r_eff_buf: Vec<f64>,
     emit_hom: Vec<f64>,
-    emit_hom_alt: Vec<f64>,
     emit_coarse: Vec<f64>,
+    saved_emit_hom: Vec<f64>,
+    saved_emit_coarse: Vec<f64>,
     e_pre_m: Vec<f64>,
     e_pre_blk_exp: Vec<i32>,
     row0: Vec<f64>,
@@ -3581,6 +4506,12 @@ impl FbWorkspace {
         }
         if self.bwd.capacity() > MAX_RETAINED_F64 {
             self.bwd = Vec::new();
+        }
+        if self.saved_emit_hom.capacity() > MAX_RETAINED_F64 {
+            self.saved_emit_hom = Vec::new();
+        }
+        if self.saved_emit_coarse.capacity() > MAX_RETAINED_F64 {
+            self.saved_emit_coarse = Vec::new();
         }
         if self.fwd_blk_exp.capacity() > MAX_RETAINED_BLK {
             self.fwd_blk_exp = Vec::new();
@@ -3615,6 +4546,7 @@ pub fn run_forward_backward_regime_corridor(
         py,
         corridor,
         local_coarse_tilts_x,
+        None,
         copula_ratio_mat,
         ln_r_base,
         r_pow_cache,
@@ -3622,8 +4554,11 @@ pub fn run_forward_backward_regime_corridor(
         regime,
         prior_mean_len,
         compute_posteriors,
+        false,
     )
 }
+
+type CodonFastPack<'a> = (&'a [[f32; 64]], &'a [u8], &'a [[f64; 20]], Option<&'a [[f32; 20]]>, bool);
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
@@ -3636,6 +4571,7 @@ fn compute_corridor_row_emissions(
     k_alpha: usize,
     full_mask: u64,
     local_coarse_tilts_x: &[f64],
+    codon_fast: Option<CodonFastPack<'_>>,
     q_to_slot: &[u8; Q_STEPS + 1],
     r_pow_by_slot: &[&[f64]],
     inv_z_q0_opt: Option<&[f64]>,
@@ -3650,9 +4586,345 @@ fn compute_corridor_row_emissions(
     let xi = px.seq.tokens[i] as usize;
     let qxi = px.qx[i];
     let rho_x = px.prof.ref_repeat_weight[i];
-    let c_tilt_row = &local_coarse_tilts_x[i * k_alpha..(i + 1) * k_alpha];
     // rho_bi = sqrt(rho_x * rho_y) <= 0.25 automatically whenever rho_x <= 0.0625 (since rho_y <= 0.99 < 1.0)
     let need_ln_c = rho_x > 0.0625;
+
+    if let Some((cop_f32, sense_to_aa, coarse_aa_x, coarse_aa_f32_opt, use_f32_z_hom)) = codon_fast {
+        let c_aa = &coarse_aa_x[i];
+        let c_aa_f32 = coarse_aa_f32_opt.map(|m| &m[i]);
+        let has_f32_aa = use_f32_z_hom && c_aa_f32.is_some() && !py.m0_aa_f32.is_empty();
+        let mx = if px.seq.has_ambig {
+            px.seq.ambig_masks[i]
+        } else {
+            1u64 << xi
+        };
+        let mx_single = !px.seq.has_ambig || mx.count_ones() == 1;
+        if mx_single
+            && qxi == 0
+            && !need_ln_c
+            && has_f32_aa
+            && inv_z_q0_opt.is_none()
+        {
+            let cr = &cop_f32[xi];
+            let cf = c_aa_f32.unwrap();
+            if !py.seq.has_ambig {
+                for j in elo..ehi {
+                    let out_idx = j - elo;
+                    let yj = py.seq.tokens[j] as usize;
+                    let qyj = py.qy[j];
+                    if qyj == 0 {
+                        out_hom[out_idx] = (cr[yj].max(1e-30)
+                            / ((dot64_f32(&py.m0_f32[j], cr) as f32) * (1.0 + 2e-5)).max(1e-30))
+                            as f64;
+                    } else {
+                        let q_slot = q_to_slot[qyj as usize] as usize;
+                        let r_row = &r_pow_by_slot[q_slot][xi * k_alpha..(xi + 1) * k_alpha];
+                        let m0_row = &py.prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
+                        let inv_z = 1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300);
+                        out_hom[out_idx] = r_row[yj].max(1e-300) * inv_z;
+                    }
+                    let ay_aa = sense_to_aa[yj] as usize;
+                    out_coarse[out_idx] = (cf[ay_aa].max(1e-30)
+                        / (dot20_f32(&py.m0_aa_f32[j], cf) * (1.0 + 2e-5)).max(1e-30))
+                        as f64;
+                }
+            } else {
+                for j in elo..ehi {
+                    let out_idx = j - elo;
+                    let my = py.seq.ambig_masks[j];
+                    let qyj = py.qy[j];
+                    if my.count_ones() == 1 {
+                        let yj = py.seq.tokens[j] as usize;
+                        if qyj == 0 {
+                            out_hom[out_idx] = (cr[yj].max(1e-30)
+                                / ((dot64_f32(&py.m0_f32[j], cr) as f32) * (1.0 + 2e-5))
+                                    .max(1e-30)) as f64;
+                        } else {
+                            let q_slot = q_to_slot[qyj as usize] as usize;
+                            let r_row = &r_pow_by_slot[q_slot][xi * k_alpha..(xi + 1) * k_alpha];
+                            let m0_row = &py.prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
+                            let inv_z = 1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300);
+                            out_hom[out_idx] = r_row[yj].max(1e-300) * inv_z;
+                        }
+                        let ay_aa = sense_to_aa[yj] as usize;
+                        out_coarse[out_idx] = (cf[ay_aa].max(1e-30)
+                            / (dot20_f32(&py.m0_aa_f32[j], cf) * (1.0 + 2e-5)).max(1e-30))
+                            as f64;
+                    } else if my == full_mask {
+                        out_hom[out_idx] = 1.0;
+                        out_coarse[out_idx] = 1.0;
+                    } else {
+                        let yj = py.seq.tokens[j] as usize;
+                        let q_slot = q_to_slot[qyj as usize] as usize;
+                        let m0_row = &py.prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
+                        let inv_z_opt = if qyj == 0 {
+                            Some(
+                                1.0 / (dot64_f32(&py.m0_f32[j], cr) * (1.0 + 1e-5)).max(1e-300),
+                            )
+                        } else {
+                            None
+                        };
+                        let (e_hom, _) = eval_ambig_emit_hom(
+                            mx,
+                            xi,
+                            my,
+                            yj,
+                            full_mask,
+                            k_alpha,
+                            r_pow_by_slot[q_slot],
+                            inv_z_opt,
+                            m0_row,
+                            r_eff_buf,
+                        );
+                        out_hom[out_idx] = e_hom;
+
+                        let z_c = dot20(&py.m0_aa[j], c_aa);
+                        let mut num = 0.0;
+                        let mut m0_my = 0.0;
+                        let mut mm = my;
+                        while mm != 0 {
+                            let z = mm.trailing_zeros() as usize;
+                            mm &= mm - 1;
+                            let m0_z = m0_row[z];
+                            m0_my += m0_z;
+                            num += m0_z * c_aa[sense_to_aa[z] as usize];
+                        }
+                        out_coarse[out_idx] = num.max(1e-300) / (m0_my * z_c).max(1e-300);
+                    }
+                }
+            }
+            return;
+        }
+        if need_ln_c {
+            for z in 0..20 {
+                ln_coarse_x[z] = c_aa[z].max(1e-300).ln();
+            }
+        }
+        if px.seq.has_ambig && mx == full_mask {
+            out_hom[..(ehi - elo)].fill(1.0);
+            for j in elo..ehi {
+                let out_idx = j - elo;
+                let my = py.seq.ambig_masks[j];
+                if my == full_mask {
+                    out_coarse[out_idx] = 1.0;
+                    continue;
+                }
+                let rho_bi = if need_ln_c {
+                    (rho_x * py.prof.site_repeat_weight[j]).sqrt()
+                } else {
+                    0.0
+                };
+                if my.count_ones() == 1 {
+                    let yj = py.seq.tokens[j] as usize;
+                    let ay_aa = sense_to_aa[yj] as usize;
+                    if rho_bi > 0.25 {
+                        let pwr_c = 1.0 - 0.85 * rho_bi;
+                        let mut z_c = 0.0;
+                        let m0_aa = &py.m0_aa[j];
+                        for a in 0..20 {
+                            z_c += m0_aa[a] * (pwr_c * ln_coarse_x[a]).exp();
+                        }
+                        out_coarse[out_idx] = (pwr_c * ln_coarse_x[ay_aa]).exp() / z_c.max(1e-300);
+                    } else if has_f32_aa {
+                        let cf = c_aa_f32.unwrap();
+                        out_coarse[out_idx] = (cf[ay_aa].max(1e-30)
+                            / (dot20_f32(&py.m0_aa_f32[j], cf) * (1.0 + 2e-5)).max(1e-30))
+                            as f64;
+                    } else {
+                        let z_c = dot20(&py.m0_aa[j], c_aa);
+                        out_coarse[out_idx] = c_aa[ay_aa].max(1e-300) / z_c.max(1e-300);
+                    }
+                } else {
+                    let m0_row = &py.prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
+                    if rho_bi > 0.25 {
+                        let pwr_c = 1.0 - 0.85 * rho_bi;
+                        let mut exp_c = [0.0f64; 20];
+                        let mut z_c = 0.0;
+                        let m0_aa = &py.m0_aa[j];
+                        for a in 0..20 {
+                            exp_c[a] = (pwr_c * ln_coarse_x[a]).exp();
+                            z_c += m0_aa[a] * exp_c[a];
+                        }
+                        let mut num = 0.0;
+                        let mut m0_my = 0.0;
+                        let mut mm = my;
+                        while mm != 0 {
+                            let z = mm.trailing_zeros() as usize;
+                            mm &= mm - 1;
+                            let m0_z = m0_row[z];
+                            m0_my += m0_z;
+                            num += m0_z * exp_c[sense_to_aa[z] as usize];
+                        }
+                        out_coarse[out_idx] = num.max(1e-300) / (m0_my * z_c).max(1e-300);
+                    } else {
+                        let z_c = dot20(&py.m0_aa[j], c_aa);
+                        let mut num = 0.0;
+                        let mut m0_my = 0.0;
+                        let mut mm = my;
+                        while mm != 0 {
+                            let z = mm.trailing_zeros() as usize;
+                            mm &= mm - 1;
+                            let m0_z = m0_row[z];
+                            m0_my += m0_z;
+                            num += m0_z * c_aa[sense_to_aa[z] as usize];
+                        }
+                        out_coarse[out_idx] = num.max(1e-300) / (m0_my * z_c).max(1e-300);
+                    }
+                }
+            }
+            return;
+        }
+
+        let mx_single = !px.seq.has_ambig || mx.count_ones() == 1;
+        for j in elo..ehi {
+            let out_idx = j - elo;
+            let my = if py.seq.has_ambig {
+                py.seq.ambig_masks[j]
+            } else {
+                1u64 << (py.seq.tokens[j] as usize)
+            };
+            if py.seq.has_ambig && my == full_mask {
+                out_hom[out_idx] = 1.0;
+                out_coarse[out_idx] = 1.0;
+                continue;
+            }
+            let yj = py.seq.tokens[j] as usize;
+            let q = qxi.max(py.qy[j]) as usize;
+            let q_slot = q_to_slot[q] as usize;
+            let m0_row = &py.prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
+
+            if mx_single && (!py.seq.has_ambig || my.count_ones() == 1) {
+                if q == 0 && inv_z_q0_opt.is_none() && use_f32_z_hom {
+                    let cr = &cop_f32[xi];
+                    out_hom[out_idx] = (cr[yj].max(1e-30)
+                        / ((dot64_f32(&py.m0_f32[j], cr) as f32) * (1.0 + 2e-5)).max(1e-30))
+                        as f64;
+                } else {
+                    let r_row = &r_pow_by_slot[q_slot][xi * k_alpha..(xi + 1) * k_alpha];
+                    let inv_z = if q == 0 {
+                        if let Some(iz_q0) = inv_z_q0_opt {
+                            iz_q0[j * k_alpha + xi]
+                        } else {
+                            1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300)
+                        }
+                    } else {
+                        1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300)
+                    };
+                    out_hom[out_idx] = r_row[yj].max(1e-300) * inv_z;
+                }
+
+                let ay_aa = sense_to_aa[yj] as usize;
+                if need_ln_c {
+                    let rho_bi = (rho_x * py.prof.site_repeat_weight[j]).sqrt();
+                    if rho_bi > 0.25 {
+                        let pwr_c = 1.0 - 0.85 * rho_bi;
+                        let mut z_coarse = 0.0;
+                        let m0_aa = &py.m0_aa[j];
+                        for a in 0..20 {
+                            z_coarse += m0_aa[a] * (pwr_c * ln_coarse_x[a]).exp();
+                        }
+                        out_coarse[out_idx] =
+                            (pwr_c * ln_coarse_x[ay_aa]).exp() / z_coarse.max(1e-300);
+                        continue;
+                    }
+                }
+                if has_f32_aa {
+                    let cf = c_aa_f32.unwrap();
+                    out_coarse[out_idx] = (cf[ay_aa].max(1e-30)
+                        / (dot20_f32(&py.m0_aa_f32[j], cf) * (1.0 + 2e-5)).max(1e-30))
+                        as f64;
+                } else {
+                    let z_coarse = dot20(&py.m0_aa[j], c_aa);
+                    out_coarse[out_idx] = c_aa[ay_aa].max(1e-300) / z_coarse.max(1e-300);
+                }
+            } else {
+                let inv_z_opt = if q == 0 && mx_single {
+                    if let Some(iz_q0) = inv_z_q0_opt {
+                        Some(iz_q0[j * k_alpha + xi])
+                    } else if use_f32_z_hom {
+                        Some(
+                            1.0 / (dot64_f32(&py.m0_f32[j], &cop_f32[xi]) * (1.0 + 1e-5))
+                                .max(1e-300),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let (e_hom, _) = eval_ambig_emit_hom(
+                    mx,
+                    xi,
+                    my,
+                    yj,
+                    full_mask,
+                    k_alpha,
+                    r_pow_by_slot[q_slot],
+                    inv_z_opt,
+                    m0_row,
+                    r_eff_buf,
+                );
+                out_hom[out_idx] = e_hom;
+
+                let rho_bi = if need_ln_c {
+                    (rho_x * py.prof.site_repeat_weight[j]).sqrt()
+                } else {
+                    0.0
+                };
+                if my.count_ones() == 1 {
+                    let ay_aa = sense_to_aa[yj] as usize;
+                    if rho_bi > 0.25 {
+                        let pwr_c = 1.0 - 0.85 * rho_bi;
+                        let mut z_c = 0.0;
+                        let m0_aa = &py.m0_aa[j];
+                        for a in 0..20 {
+                            z_c += m0_aa[a] * (pwr_c * ln_coarse_x[a]).exp();
+                        }
+                        out_coarse[out_idx] = (pwr_c * ln_coarse_x[ay_aa]).exp() / z_c.max(1e-300);
+                    } else {
+                        let z_c = dot20(&py.m0_aa[j], c_aa);
+                        out_coarse[out_idx] = c_aa[ay_aa].max(1e-300) / z_c.max(1e-300);
+                    }
+                } else if rho_bi > 0.25 {
+                    let pwr_c = 1.0 - 0.85 * rho_bi;
+                    let mut exp_c = [0.0f64; 20];
+                    let mut z_c = 0.0;
+                    let m0_aa = &py.m0_aa[j];
+                    for a in 0..20 {
+                        exp_c[a] = (pwr_c * ln_coarse_x[a]).exp();
+                        z_c += m0_aa[a] * exp_c[a];
+                    }
+                    let mut num = 0.0;
+                    let mut m0_my = 0.0;
+                    let mut mm = my;
+                    while mm != 0 {
+                        let z = mm.trailing_zeros() as usize;
+                        mm &= mm - 1;
+                        let m0_z = m0_row[z];
+                        m0_my += m0_z;
+                        num += m0_z * exp_c[sense_to_aa[z] as usize];
+                    }
+                    out_coarse[out_idx] = num.max(1e-300) / (m0_my * z_c).max(1e-300);
+                } else {
+                    let z_c = dot20(&py.m0_aa[j], c_aa);
+                    let mut num = 0.0;
+                    let mut m0_my = 0.0;
+                    let mut mm = my;
+                    while mm != 0 {
+                        let z = mm.trailing_zeros() as usize;
+                        mm &= mm - 1;
+                        let m0_z = m0_row[z];
+                        m0_my += m0_z;
+                        num += m0_z * c_aa[sense_to_aa[z] as usize];
+                    }
+                    out_coarse[out_idx] = num.max(1e-300) / (m0_my * z_c).max(1e-300);
+                }
+            }
+        }
+        return;
+    }
+
+    let c_tilt_row = &local_coarse_tilts_x[i * k_alpha..(i + 1) * k_alpha];
     if need_ln_c {
         for z in 0..k_alpha {
             ln_coarse_x[z] = c_tilt_row[z].max(1e-300).ln();
@@ -3699,15 +4971,82 @@ fn compute_corridor_row_emissions(
         }
     } else {
         let mx = px.seq.ambig_masks[i];
+        if mx == full_mask {
+            out_hom[..(ehi - elo)].fill(1.0);
+            for j in elo..ehi {
+                let out_idx = j - elo;
+                let my = py.seq.ambig_masks[j];
+                if my == full_mask {
+                    out_coarse[out_idx] = 1.0;
+                    continue;
+                }
+                let yj = py.seq.tokens[j] as usize;
+                let m0_row = &py.prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
+                let rho_bi = if need_ln_c {
+                    (rho_x * py.prof.site_repeat_weight[j]).sqrt()
+                } else {
+                    0.0
+                };
+                out_coarse[out_idx] = eval_ambig_emit_coarse(
+                    my,
+                    yj,
+                    full_mask,
+                    k_alpha,
+                    c_tilt_row,
+                    ln_coarse_x,
+                    rho_bi,
+                    m0_row,
+                );
+            }
+            return;
+        }
+
+        let mx_single = mx.count_ones() == 1;
         for j in elo..ehi {
-            let yj = py.seq.tokens[j] as usize;
+            let out_idx = j - elo;
             let my = py.seq.ambig_masks[j];
+            if my == full_mask {
+                out_hom[out_idx] = 1.0;
+                out_coarse[out_idx] = 1.0;
+                continue;
+            }
+            let yj = py.seq.tokens[j] as usize;
             let qyj = py.qy[j];
             let q = qxi.max(qyj) as usize;
             let q_slot = q_to_slot[q] as usize;
             let m0_row = &py.prof.site_m0_dist[j * k_alpha..(j + 1) * k_alpha];
 
-            let inv_z_opt = if q == 0 && mx.count_ones() == 1 && my != full_mask {
+            if mx_single && my.count_ones() == 1 {
+                let r_row = &r_pow_by_slot[q_slot][xi * k_alpha..(xi + 1) * k_alpha];
+                let inv_z = if q == 0 {
+                    if let Some(iz_q0) = inv_z_q0_opt {
+                        iz_q0[j * k_alpha + xi]
+                    } else {
+                        1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300)
+                    }
+                } else {
+                    1.0 / dot_k_unrolled(m0_row, r_row).max(1e-300)
+                };
+                out_hom[out_idx] = r_row[yj].max(1e-300) * inv_z;
+                if need_ln_c {
+                    let rho_bi = (rho_x * py.prof.site_repeat_weight[j]).sqrt();
+                    if rho_bi > 0.25 {
+                        let pwr_c = 1.0 - 0.85 * rho_bi;
+                        let mut z_coarse = 0.0;
+                        for z in 0..k_alpha {
+                            z_coarse += m0_row[z] * (pwr_c * ln_coarse_x[z]).exp();
+                        }
+                        out_coarse[out_idx] =
+                            (pwr_c * ln_coarse_x[yj]).exp() / z_coarse.max(1e-300);
+                        continue;
+                    }
+                }
+                let z_coarse = dot_k_unrolled(m0_row, c_tilt_row);
+                out_coarse[out_idx] = c_tilt_row[yj].max(1e-300) / z_coarse.max(1e-300);
+                continue;
+            }
+
+            let inv_z_opt = if q == 0 && mx_single {
                 inv_z_q0_opt.map(|iz_q0| iz_q0[j * k_alpha + xi])
             } else {
                 None
@@ -3724,7 +5063,6 @@ fn compute_corridor_row_emissions(
                 m0_row,
                 r_eff_buf,
             );
-            let out_idx = j - elo;
             out_hom[out_idx] = e_hom;
 
             let rho_bi = if need_ln_c {
@@ -3752,6 +5090,7 @@ fn run_forward_backward_regime_corridor_cached(
     py: &PreparedSeq,
     corridor: &CorridorBounds,
     local_coarse_tilts_x: &[f64],
+    codon_fast: Option<CodonFastPack<'_>>,
     copula_ratio_mat: &[f64],
     ln_r_base: &[f64],
     r_pow_cache: Option<&[OnceLock<Vec<f64>>]>,
@@ -3759,6 +5098,7 @@ fn run_forward_backward_regime_corridor_cached(
     regime: TransducerRegime,
     prior_mean_len: f64,
     compute_posteriors: bool,
+    skip_bubbles: bool,
 ) -> BandedRegimeFB {
     let lx = px.seq.len();
     let ly = py.seq.len();
@@ -3882,6 +5222,7 @@ fn run_forward_backward_regime_corridor_cached(
                         k_alpha,
                         full_mask,
                         local_coarse_tilts_x,
+                        codon_fast,
                         &q_to_slot,
                         &r_pow_by_slot,
                         inv_z_q0_opt,
@@ -3957,11 +5298,10 @@ fn run_forward_backward_regime_corridor_cached(
         }
 
         let n_emit = corridor.emit_offset[lx];
-        ws.emit_hom.resize(ly, 0.0);
-        ws.emit_hom_alt.resize(ly, 0.0);
-        ws.emit_coarse.resize(ly, 0.0);
+        ws.saved_emit_hom.resize(n_emit, 0.0);
+        ws.saved_emit_coarse.resize(n_emit, 0.0);
 
-        // Full Linear Forward-Backward on corridor sparse storage with per-row on-the-fly emissions
+        // Full Linear Forward-Backward on corridor sparse storage caching forward emissions for backward reuse
         ws.row_blk_off.clear();
         ws.row_blk_off.reserve(lx + 2);
         let mut blk_acc = 0usize;
@@ -3981,6 +5321,7 @@ fn run_forward_backward_regime_corridor_cached(
         for i in 1..=lx {
             let e_prev_lo = corridor.emit_lo[i - 1];
             let e_prev_hi = corridor.emit_hi[i - 1];
+            let eb_prev = corridor.emit_offset[i - 1];
             let e_prev_span = e_prev_hi.saturating_sub(e_prev_lo);
             if e_prev_span > 0 {
                 compute_corridor_row_emissions(
@@ -3992,13 +5333,14 @@ fn run_forward_backward_regime_corridor_cached(
                     k_alpha,
                     full_mask,
                     local_coarse_tilts_x,
+                    codon_fast,
                     &q_to_slot,
                     &r_pow_by_slot,
                     inv_z_q0_opt,
                     &mut ws.ln_coarse_x,
                     &mut ws.r_eff_buf,
-                    &mut ws.emit_hom[..e_prev_span],
-                    &mut ws.emit_coarse[..e_prev_span],
+                    &mut ws.saved_emit_hom[eb_prev..eb_prev + e_prev_span],
+                    &mut ws.saved_emit_coarse[eb_prev..eb_prev + e_prev_span],
                 );
             }
 
@@ -4043,9 +5385,9 @@ fn run_forward_backward_regime_corridor_cached(
                 c_lo >> BLK_SHIFT,
                 &ws.e_pre_m,
                 &ws.e_pre_blk_exp,
-                &ws.emit_hom,
-                &ws.emit_coarse,
-                0,
+                &ws.saved_emit_hom,
+                &ws.saved_emit_coarse,
+                eb_prev,
                 e_prev_lo,
                 &mut eof_m,
                 &mut eof_e,
@@ -4092,28 +5434,12 @@ fn run_forward_backward_regime_corridor_cached(
 
         for i in (1..=lx).rev() {
             let e_prev_lo = corridor.emit_lo[i - 1];
-            let e_prev_hi = corridor.emit_hi[i - 1];
-            let e_prev_span = e_prev_hi.saturating_sub(e_prev_lo);
-            if e_prev_span > 0 {
-                compute_corridor_row_emissions(
-                    i - 1,
-                    e_prev_lo,
-                    e_prev_hi,
-                    px,
-                    py,
-                    k_alpha,
-                    full_mask,
-                    local_coarse_tilts_x,
-                    &q_to_slot,
-                    &r_pow_by_slot,
-                    inv_z_q0_opt,
-                    &mut ws.ln_coarse_x,
-                    &mut ws.r_eff_buf,
-                    &mut ws.emit_hom[..e_prev_span],
-                    &mut ws.emit_coarse[..e_prev_span],
-                );
-            }
-            let e_cur_lo = if i < lx { corridor.emit_lo[i] } else { 0 };
+            let eb_prev = corridor.emit_offset[i - 1];
+            let (e_cur_lo, eb_cur) = if i < lx {
+                (corridor.emit_lo[i], corridor.emit_offset[i])
+            } else {
+                (0, 0)
+            };
 
             let c_lo = corridor.j_lo[i];
             let c_hi = corridor.j_hi[i];
@@ -4252,7 +5578,7 @@ fn run_forward_backward_regime_corridor_cached(
                         0.0
                     };
                     let ec_prev = if in_cur_right {
-                        ws.emit_coarse[j - e_prev_lo]
+                        ws.saved_emit_coarse[eb_prev + (j - e_prev_lo)]
                     } else {
                         0.0
                     };
@@ -4260,7 +5586,7 @@ fn run_forward_backward_regime_corridor_cached(
                         let s_nd = if use_right { s_n_right } else { s_n_same };
                         let bm_off = ((corridor.row_offset[i + 1] - c_row_end) + (j + 1 - n_lo)) * NB;
                         (
-                            ws.emit_hom_alt[j - e_cur_lo],
+                            ws.saved_emit_hom[eb_cur + (j - e_cur_lo)],
                             next_all[bm_off + BM] * s_nd,
                         )
                     } else {
@@ -4393,14 +5719,21 @@ fn run_forward_backward_regime_corridor_cached(
                     normalize_block_slice(&mut cur_slice[blk_lo..blk_hi], e_ref);
             }
             let _ = nb_start;
-            std::mem::swap(&mut ws.emit_hom, &mut ws.emit_hom_alt);
         }
 
         let inv_eof_m = 1.0 / eof_m[0];
         let eof_exp = eof_e[0];
         let mut post_fine_banded = vec![0.0f64; n_emit];
-        let mut post_bx = vec![0.0f64; lx];
-        let mut post_by = vec![0.0f64; ly];
+        let mut post_bx = if skip_bubbles {
+            Vec::new()
+        } else {
+            vec![0.0f64; lx]
+        };
+        let mut post_by = if skip_bubbles {
+            Vec::new()
+        } else {
+            vec![0.0f64; ly]
+        };
 
         for i in 0..lx {
             let r = i + 1;
@@ -4425,53 +5758,55 @@ fn run_forward_backward_regime_corridor_cached(
             }
         }
 
-        for i in 0..lx {
-            let r = i + 1;
-            let r_lo = corridor.j_lo[r];
-            let r_hi = corridor.j_hi[r];
-            let rb_start = r_lo >> BLK_SHIFT;
-            let rb_end = r_hi >> BLK_SHIFT;
-            let r_row_off = corridor.row_offset[r];
-            let r_blk_off = ws.row_blk_off[r];
-            let mut acc = 0.0;
-            for b in rb_start..=rb_end {
-                let fe = ws.fwd_blk_exp[r_blk_off + (b - rb_start)];
-                let be = ws.bwd_blk_exp[r_blk_off + (b - rb_start)];
-                if fe != ZERO_EXP && be != ZERO_EXP {
-                    let s = ldexp_f64(inv_eof_m, fe + be - eof_exp);
-                    let jb_lo = (b << BLK_SHIFT).max(r_lo);
-                    let jb_hi = ((b << BLK_SHIFT) | BLK_MASK).min(r_hi);
-                    let mut blk_sum = 0.0;
-                    for j in jb_lo..=jb_hi {
-                        let c_idx = (r_row_off + (j - r_lo)) * NB + BBX;
-                        blk_sum += ws.fwd[c_idx] * ws.bwd[c_idx];
+        if !skip_bubbles {
+            for i in 0..lx {
+                let r = i + 1;
+                let r_lo = corridor.j_lo[r];
+                let r_hi = corridor.j_hi[r];
+                let rb_start = r_lo >> BLK_SHIFT;
+                let rb_end = r_hi >> BLK_SHIFT;
+                let r_row_off = corridor.row_offset[r];
+                let r_blk_off = ws.row_blk_off[r];
+                let mut acc = 0.0;
+                for b in rb_start..=rb_end {
+                    let fe = ws.fwd_blk_exp[r_blk_off + (b - rb_start)];
+                    let be = ws.bwd_blk_exp[r_blk_off + (b - rb_start)];
+                    if fe != ZERO_EXP && be != ZERO_EXP {
+                        let s = ldexp_f64(inv_eof_m, fe + be - eof_exp);
+                        let jb_lo = (b << BLK_SHIFT).max(r_lo);
+                        let jb_hi = ((b << BLK_SHIFT) | BLK_MASK).min(r_hi);
+                        let mut blk_sum = 0.0;
+                        for j in jb_lo..=jb_hi {
+                            let c_idx = (r_row_off + (j - r_lo)) * NB + BBX;
+                            blk_sum += ws.fwd[c_idx] * ws.bwd[c_idx];
+                        }
+                        acc += blk_sum * s;
                     }
-                    acc += blk_sum * s;
                 }
+                post_bx[i] = acc.clamp(0.0, 1.0);
             }
-            post_bx[i] = acc.clamp(0.0, 1.0);
-        }
 
-        for i in 1..=lx {
-            let r_lo = corridor.j_lo[i];
-            let rb_start = r_lo >> BLK_SHIFT;
-            let r_row_off = corridor.row_offset[i];
-            let r_blk_off = ws.row_blk_off[i];
-            let elo = corridor.emit_lo[i - 1];
-            let ehi = corridor.emit_hi[i - 1];
-            for j in elo..ehi {
-                let b1 = (j + 1) >> BLK_SHIFT;
-                let fe = ws.fwd_blk_exp[r_blk_off + (b1 - rb_start)];
-                let be = ws.bwd_blk_exp[r_blk_off + (b1 - rb_start)];
-                if fe != ZERO_EXP && be != ZERO_EXP {
-                    let s = ldexp_f64(inv_eof_m, fe + be - eof_exp);
-                    let c_idx = (r_row_off + (j + 1 - r_lo)) * NB + BBY;
-                    post_by[j] += ws.fwd[c_idx] * ws.bwd[c_idx] * s;
+            for i in 1..=lx {
+                let r_lo = corridor.j_lo[i];
+                let rb_start = r_lo >> BLK_SHIFT;
+                let r_row_off = corridor.row_offset[i];
+                let r_blk_off = ws.row_blk_off[i];
+                let elo = corridor.emit_lo[i - 1];
+                let ehi = corridor.emit_hi[i - 1];
+                for j in elo..ehi {
+                    let b1 = (j + 1) >> BLK_SHIFT;
+                    let fe = ws.fwd_blk_exp[r_blk_off + (b1 - rb_start)];
+                    let be = ws.bwd_blk_exp[r_blk_off + (b1 - rb_start)];
+                    if fe != ZERO_EXP && be != ZERO_EXP {
+                        let s = ldexp_f64(inv_eof_m, fe + be - eof_exp);
+                        let c_idx = (r_row_off + (j + 1 - r_lo)) * NB + BBY;
+                        post_by[j] += ws.fwd[c_idx] * ws.bwd[c_idx] * s;
+                    }
                 }
             }
-        }
-        for v in &mut post_by {
-            *v = v.clamp(0.0, 1.0);
+            for v in &mut post_by {
+                *v = v.clamp(0.0, 1.0);
+            }
         }
         ws.release_oversized_buffers();
 
@@ -5686,31 +7021,81 @@ pub fn populate_pair_posteriors_prepared(
     let r_pow_stride = Q_STEPS + 1;
     for &(g, wn) in &state.active_regimes {
         let r_locks = &tables.r_pow_locks[g * r_pow_stride..(g + 1) * r_pow_stride];
+        let inv_y = py.inv_z_q0_locks[g]
+            .get()
+            .map(Vec::as_slice)
+            .or_else(|| {
+                (corridor_xy.row_offset[lx + 1]
+                    >= ly.saturating_mul(tables.k_alpha).saturating_mul(2))
+                    .then(|| py.get_inv_z_q0(g, tables))
+            });
+        let inv_x = px.inv_z_q0_locks[g]
+            .get()
+            .map(Vec::as_slice)
+            .or_else(|| {
+                (corridor_yx.row_offset[ly + 1]
+                    >= lx.saturating_mul(tables.k_alpha).saturating_mul(2))
+                    .then(|| px.get_inv_z_q0(g, tables))
+            });
+        let is_codon_fast = px.seq.mode == SeqMode::Codon
+            && !px.m0_aa.is_empty()
+            && !py.m0_aa.is_empty()
+            && !tables.copulas_f32.is_empty();
+        let codon_fast_xy = is_codon_fast.then(|| {
+            (
+                tables.copulas_f32[g].as_slice(),
+                tables.sense_to_aa.as_slice(),
+                px.get_local_coarse_aa(g, tables),
+                None,
+                false,
+            )
+        });
+        let codon_fast_yx = is_codon_fast.then(|| {
+            (
+                tables.copulas_f32[g].as_slice(),
+                tables.sense_to_aa.as_slice(),
+                py.get_local_coarse_aa(g, tables),
+                None,
+                false,
+            )
+        });
         let fb_xy = run_forward_backward_regime_corridor_cached(
             px,
             py,
             &corridor_xy,
-            px.get_local_coarse(g, tables),
+            if codon_fast_xy.is_some() {
+                &[]
+            } else {
+                px.get_local_coarse(g, tables)
+            },
+            codon_fast_xy,
             &tables.copulas[g],
             &tables.ln_r_bases[g],
             Some(r_locks),
-            Some(py.get_inv_z_q0(g, tables)),
+            inv_y,
             tables.regimes[g],
             PRIOR_MEAN_LEN,
             true,
+            false,
         );
         let fb_yx = run_forward_backward_regime_corridor_cached(
             py,
             px,
             &corridor_yx,
-            py.get_local_coarse(g, tables),
+            if codon_fast_yx.is_some() {
+                &[]
+            } else {
+                py.get_local_coarse(g, tables)
+            },
+            codon_fast_yx,
             &tables.copulas[g],
             &tables.ln_r_bases[g],
             Some(r_locks),
-            Some(px.get_inv_z_q0(g, tables)),
+            inv_x,
             tables.regimes[g],
             PRIOR_MEAN_LEN,
             true,
+            false,
         );
 
         if fb_xy.post_fine_banded.len() != n_emit
@@ -5784,6 +7169,120 @@ pub fn populate_pair_posteriors_prepared(
     res.fine_cov_y = Vec::new();
 }
 
+/// Fast single-direction peak-regime Phase-B posterior extractor for `squint search` winners.
+/// Skips reverse-direction symmetrization, bubble arrays, and multi-scale bubble segmentation.
+pub fn populate_pair_posteriors_for_search(
+    res: &mut PairHomologyResult,
+    state: &PairForwardState,
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    tables: &GlobalRegimeTables,
+) {
+    let lx = px.seq.len();
+    let ly = py.seq.len();
+    let g_star_opt = state
+        .active_regimes
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|x| x.0);
+    let Some(g_star) = g_star_opt else {
+        res.fine_edges.clear();
+        return;
+    };
+    if lx == 0 || ly == 0 {
+        res.fine_edges.clear();
+        return;
+    }
+
+    let corridor_xy = CorridorBounds::from_bounds(
+        state.lx,
+        state.ly,
+        state.j_lo.iter().map(|&v| v as usize).collect(),
+        state.j_hi.iter().map(|&v| v as usize).collect(),
+        state.is_full_grid,
+        state.is_anchored,
+        state.anchor_count,
+        state.est_aa_div,
+        state.est_syn_div,
+        state.est_f_shared,
+    );
+    let r_pow_stride = Q_STEPS + 1;
+    let r_locks = &tables.r_pow_locks[g_star * r_pow_stride..(g_star + 1) * r_pow_stride];
+    let inv_y = py.inv_z_q0_locks[g_star]
+        .get()
+        .map(Vec::as_slice)
+        .or_else(|| {
+            (corridor_xy.row_offset[lx + 1] >= ly.saturating_mul(tables.k_alpha).saturating_mul(2))
+                .then(|| py.get_inv_z_q0(g_star, tables))
+        });
+
+    let codon_fast_xy = (px.seq.mode == SeqMode::Codon
+        && !px.m0_aa.is_empty()
+        && !py.m0_aa.is_empty()
+        && !tables.copulas_f32.is_empty())
+    .then(|| {
+        (
+            tables.copulas_f32[g_star].as_slice(),
+            tables.sense_to_aa.as_slice(),
+            px.get_local_coarse_aa(g_star, tables),
+            Some(px.get_local_coarse_aa_f32(g_star, tables)),
+            true,
+        )
+    });
+    let fb_xy = run_forward_backward_regime_corridor_cached(
+        px,
+        py,
+        &corridor_xy,
+        if codon_fast_xy.is_some() {
+            &[]
+        } else {
+            px.get_local_coarse(g_star, tables)
+        },
+        codon_fast_xy,
+        &tables.copulas[g_star],
+        &tables.ln_r_bases[g_star],
+        Some(r_locks),
+        inv_y,
+        tables.regimes[g_star],
+        PRIOR_MEAN_LEN,
+        true,
+        true,
+    );
+    let n_emit = corridor_xy.emit_offset[lx];
+    if fb_xy.post_fine_banded.len() != n_emit {
+        res.fine_edges.clear();
+        return;
+    }
+
+    let hpost = res.homology_posterior;
+    let mut fine_edges = Vec::new();
+    let mut sum_fine = 0.0f64;
+    for i in 0..lx {
+        let elo = corridor_xy.emit_lo[i];
+        let ehi = corridor_xy.emit_hi[i];
+        let eb = corridor_xy.emit_offset[i];
+        for j in elo..ehi {
+            let raw_p = fb_xy.post_fine_banded[eb + (j - elo)];
+            let p = raw_p * hpost;
+            if p > 0.0 {
+                sum_fine += p;
+            }
+            if p >= 0.01 || raw_p >= 0.015 {
+                fine_edges.push(SparseHomologyEdge {
+                    idx_x: i,
+                    idx_y: j,
+                    posterior: p,
+                    cond_posterior: raw_p,
+                    cod_posterior: 0.0,
+                });
+            }
+        }
+    }
+    res.est_f_shared = (2.0 * sum_fine / ((lx + ly) as f64)).clamp(0.02, 1.0);
+    fine_edges.shrink_to_fit();
+    res.fine_edges = fine_edges;
+}
+
 pub fn evaluate_pair_homology_prepared(
     px: &PreparedSeq,
     py: &PreparedSeq,
@@ -5793,13 +7292,115 @@ pub fn evaluate_pair_homology_prepared(
     frameshifts: Vec<FrameshiftEvent>,
     fs_extra_nats: f64,
 ) -> (PairHomologyResult, Option<PairForwardState>) {
+    evaluate_pair_homology_prepared_with_corridor(
+        px,
+        py,
+        gc,
+        tables,
+        None,
+        compute_posteriors,
+        frameshifts,
+        fs_extra_nats,
+    )
+}
+
+pub fn evaluate_pair_homology_prepared_with_corridor(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    gc: &GeneticCode,
+    tables: &GlobalRegimeTables,
+    corridor_override: Option<CorridorBounds>,
+    compute_posteriors: bool,
+    frameshifts: Vec<FrameshiftEvent>,
+    fs_extra_nats: f64,
+) -> (PairHomologyResult, Option<PairForwardState>) {
+    evaluate_pair_homology_prepared_with_corridor_opts(
+        px,
+        py,
+        gc,
+        tables,
+        corridor_override,
+        false,
+        compute_posteriors,
+        frameshifts,
+        fs_extra_nats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_pair_homology_prepared_with_corridor_opts(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    gc: &GeneticCode,
+    tables: &GlobalRegimeTables,
+    corridor_override: Option<CorridorBounds>,
+    fast_search_bracket: bool,
+    compute_posteriors: bool,
+    frameshifts: Vec<FrameshiftEvent>,
+    fs_extra_nats: f64,
+) -> (PairHomologyResult, Option<PairForwardState>) {
+    evaluate_pair_homology_internal(
+        px,
+        py,
+        gc,
+        tables,
+        corridor_override,
+        fast_search_bracket,
+        false,
+        compute_posteriors,
+        frameshifts,
+        fs_extra_nats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_pair_homology_for_search(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    gc: &GeneticCode,
+    tables: &GlobalRegimeTables,
+    corridor_override: Option<CorridorBounds>,
+    fast_search_bracket: bool,
+    fuse_sole_winner_posteriors: bool,
+    frameshifts: Vec<FrameshiftEvent>,
+    fs_extra_nats: f64,
+) -> (PairHomologyResult, Option<PairForwardState>) {
+    evaluate_pair_homology_internal(
+        px,
+        py,
+        gc,
+        tables,
+        corridor_override,
+        fast_search_bracket,
+        fuse_sole_winner_posteriors,
+        false,
+        frameshifts,
+        fs_extra_nats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_pair_homology_internal(
+    px: &PreparedSeq,
+    py: &PreparedSeq,
+    gc: &GeneticCode,
+    tables: &GlobalRegimeTables,
+    corridor_override: Option<CorridorBounds>,
+    fast_search_bracket: bool,
+    fuse_sole_winner_posteriors: bool,
+    compute_posteriors: bool,
+    frameshifts: Vec<FrameshiftEvent>,
+    fs_extra_nats: f64,
+) -> (PairHomologyResult, Option<PairForwardState>) {
     assert_eq!(px.seq.mode, py.seq.mode);
     let mode = px.seq.mode;
     if mode == SeqMode::Hybrid {
-        return crate::hybrid::evaluate_hybrid_pair_homology_prepared(
+        return crate::hybrid::evaluate_hybrid_pair_homology_with_cache(
             px,
+            None,
             py,
             gc,
+            corridor_override,
             compute_posteriors,
             frameshifts,
             fs_extra_nats,
@@ -5841,7 +7442,7 @@ pub fn evaluate_pair_homology_prepared(
     let len_nats_y = geometric_len_nats(ly);
     let len_nats_x = geometric_len_nats(lx);
 
-    let corridor_xy = build_anchor_corridor(px, py, gc);
+    let corridor_xy = corridor_override.unwrap_or_else(|| build_anchor_corridor(px, py, gc));
     let corridor_yx = corridor_xy.transpose();
     let r_pow_stride = Q_STEPS + 1;
     let use_xy_primary = lx <= ly;
@@ -5849,28 +7450,61 @@ pub fn evaluate_pair_homology_prepared(
     let mut ln_p_xy_all = vec![None::<f64>; n_reg];
     let mut ln_p_yx_all = vec![None::<f64>; n_reg];
 
-    let eval_xy = |g: usize, ln_p_xy_slot: &mut [Option<f64>]| {
-        if ln_p_xy_slot[g].is_some() {
-            return;
+    let is_codon_fast = mode == SeqMode::Codon
+        && !px.m0_aa.is_empty()
+        && !py.m0_aa.is_empty()
+        && !tables.copulas_f32.is_empty();
+
+    let eval_xy = |g: usize, ln_p_xy_slot: &mut [Option<f64>], want_post: bool| -> Option<Vec<f64>> {
+        if ln_p_xy_slot[g].is_some() && !want_post {
+            return None;
         }
         let reg = tables.regimes[g];
         // CRITICAL KRAFT INVARIANT: always divide by FULL (unbanded) path partition function!
-        let ln_path_xy = compute_ln_path_partition(lx, ly, reg, PRIOR_MEAN_LEN);
+        let ln_path_xy = if fast_search_bracket {
+            compute_ln_path_partition_fast_kraft(lx, ly, reg, PRIOR_MEAN_LEN)
+        } else {
+            compute_ln_path_partition(lx, ly, reg, PRIOR_MEAN_LEN)
+        };
         let r_locks = &tables.r_pow_locks[g * r_pow_stride..(g + 1) * r_pow_stride];
+        let inv_y = py.inv_z_q0_locks[g]
+            .get()
+            .map(Vec::as_slice)
+            .or_else(|| {
+                (corridor_xy.row_offset[lx + 1]
+                    >= ly.saturating_mul(tables.k_alpha).saturating_mul(2))
+                    .then(|| py.get_inv_z_q0(g, tables))
+            });
+        let codon_fast_xy = is_codon_fast.then(|| {
+            (
+                tables.copulas_f32[g].as_slice(),
+                tables.sense_to_aa.as_slice(),
+                px.get_local_coarse_aa(g, tables),
+                fast_search_bracket.then(|| px.get_local_coarse_aa_f32(g, tables)),
+                fast_search_bracket,
+            )
+        });
         let fb_xy = run_forward_backward_regime_corridor_cached(
             px,
             py,
             &corridor_xy,
-            px.get_local_coarse(g, tables),
+            if codon_fast_xy.is_some() {
+                &[]
+            } else {
+                px.get_local_coarse(g, tables)
+            },
+            codon_fast_xy,
             &tables.copulas[g],
             &tables.ln_r_bases[g],
             Some(r_locks),
-            Some(py.get_inv_z_q0(g, tables)),
+            inv_y,
             reg,
             PRIOR_MEAN_LEN,
-            false,
+            want_post,
+            fuse_sole_winner_posteriors,
         );
         ln_p_xy_slot[g] = Some(ln_prior_reg + fb_xy.ln_prob_y_given_x - ln_path_xy);
+        want_post.then_some(fb_xy.post_fine_banded)
     };
 
     let eval_yx = |g: usize, ln_p_yx_slot: &mut [Option<f64>]| {
@@ -5879,23 +7513,52 @@ pub fn evaluate_pair_homology_prepared(
         }
         let reg = tables.regimes[g];
         // CRITICAL KRAFT INVARIANT: always divide by FULL (unbanded) path partition function!
-        let ln_path_yx = compute_ln_path_partition(ly, lx, reg, PRIOR_MEAN_LEN);
+        let ln_path_yx = if fast_search_bracket {
+            compute_ln_path_partition_fast_kraft(ly, lx, reg, PRIOR_MEAN_LEN)
+        } else {
+            compute_ln_path_partition(ly, lx, reg, PRIOR_MEAN_LEN)
+        };
         let r_locks = &tables.r_pow_locks[g * r_pow_stride..(g + 1) * r_pow_stride];
+        let inv_x = px.inv_z_q0_locks[g]
+            .get()
+            .map(Vec::as_slice)
+            .or_else(|| {
+                (corridor_yx.row_offset[ly + 1]
+                    >= lx.saturating_mul(tables.k_alpha).saturating_mul(2))
+                    .then(|| px.get_inv_z_q0(g, tables))
+            });
+        let codon_fast_yx = is_codon_fast.then(|| {
+            (
+                tables.copulas_f32[g].as_slice(),
+                tables.sense_to_aa.as_slice(),
+                py.get_local_coarse_aa(g, tables),
+                fast_search_bracket.then(|| py.get_local_coarse_aa_f32(g, tables)),
+                fast_search_bracket,
+            )
+        });
         let fb_yx = run_forward_backward_regime_corridor_cached(
             py,
             px,
             &corridor_yx,
-            py.get_local_coarse(g, tables),
+            if codon_fast_yx.is_some() {
+                &[]
+            } else {
+                py.get_local_coarse(g, tables)
+            },
+            codon_fast_yx,
             &tables.copulas[g],
             &tables.ln_r_bases[g],
             Some(r_locks),
-            Some(px.get_inv_z_q0(g, tables)),
+            inv_x,
             reg,
             PRIOR_MEAN_LEN,
             false,
+            true,
         );
         ln_p_yx_slot[g] = Some(ln_prior_reg + fb_yx.ln_prob_y_given_x - ln_path_yx);
     };
+
+    let mut fused_post_xy: Option<(usize, Vec<f64>)> = None;
 
     // Fast non-homolog rejection screen when no anchor chain exists on long sequences
     if !corridor_xy.is_anchored && lx.min(ly) > 120 {
@@ -5911,7 +7574,7 @@ pub fn evaluate_pair_homology_prepared(
         };
 
         let p_deep = if use_xy_primary {
-            eval_xy(g_deep, &mut ln_p_xy_all);
+            let _ = eval_xy(g_deep, &mut ln_p_xy_all, false);
             ln_p_xy_all[g_deep].unwrap()
         } else {
             eval_yx(g_deep, &mut ln_p_yx_all);
@@ -5924,7 +7587,7 @@ pub fn evaluate_pair_homology_prepared(
         } else {
             if g_mid != g_deep {
                 let p_mid = if use_xy_primary {
-                    eval_xy(g_mid, &mut ln_p_xy_all);
+                    let _ = eval_xy(g_mid, &mut ln_p_xy_all, false);
                     ln_p_xy_all[g_mid].unwrap()
                 } else {
                     eval_yx(g_mid, &mut ln_p_yx_all);
@@ -5974,7 +7637,88 @@ pub fn evaluate_pair_homology_prepared(
     }
 
     let nearly_equal_len = lx * 10 >= ly * 9 && ly * 10 >= lx * 9;
-    if n_reg >= 6
+    if fast_search_bracket && n_reg >= 6 && corridor_xy.is_anchored {
+        // Kraft-preserving single-peak or 2-regime search bracket (`ln_prior_reg = -ln(G)` unchanged):
+        let ln_aa = corridor_xy.est_aa_div.ln();
+        let ln_syn = corridor_xy.est_syn_div.ln();
+        let mut ranked: Vec<(f64, usize)> = (0..n_reg)
+            .map(|g| {
+                let reg = tables.regimes[g];
+                let d_aa = reg.t_primary.ln() - ln_aa;
+                let d_syn = if mode == SeqMode::Codon {
+                    reg.t_syn.ln() - ln_syn
+                } else {
+                    0.0
+                };
+                (d_aa * d_aa + 0.25 * d_syn * d_syn, g)
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let g0 = ranked[0].1;
+        let d0 = ranked[0].0;
+
+        if use_xy_primary {
+            if let Some(pv) = eval_xy(g0, &mut ln_p_xy_all, fuse_sole_winner_posteriors) {
+                fused_post_xy = Some((g0, pv));
+            }
+        } else {
+            eval_yx(g0, &mut ln_p_yx_all);
+        }
+        let g0_dir_gain = if use_xy_primary {
+            l0_y + ln_p_xy_all[g0].unwrap() - len_nats_y - fs_extra_nats
+        } else {
+            l0_x + ln_p_yx_all[g0].unwrap() - len_nats_x - fs_extra_nats
+        };
+
+        if corridor_xy.anchor_count >= 4
+            && g0_dir_gain >= 20.0
+            && (d0 <= 2.5 || fuse_sole_winner_posteriors)
+        {
+            if use_xy_primary {
+                eval_yx(g0, &mut ln_p_yx_all);
+            } else if let Some(pv) = eval_xy(
+                g0,
+                &mut ln_p_xy_all,
+                fuse_sole_winner_posteriors && g0_dir_gain >= 8.0,
+            ) {
+                fused_post_xy = Some((g0, pv));
+            }
+        } else {
+            let mut seed_g: Vec<usize> = ranked.iter().take(2).map(|&(_, g)| g).collect();
+            if corridor_xy.anchor_count < 12 && !seed_g.contains(&(n_reg / 2)) {
+                seed_g.push(n_reg / 2);
+            }
+            for &g in &seed_g {
+                if g == g0 {
+                    continue;
+                }
+                if use_xy_primary {
+                    let _ = eval_xy(g, &mut ln_p_xy_all, false);
+                } else {
+                    eval_yx(g, &mut ln_p_yx_all);
+                }
+            }
+            let primary_val = |g: usize, xy_s: &[Option<f64>], yx_s: &[Option<f64>]| -> Option<f64> {
+                if use_xy_primary { xy_s[g] } else { yx_s[g] }
+            };
+            let mut prim_scored: Vec<(f64, usize)> = seed_g
+                .iter()
+                .filter_map(|&g| primary_val(g, &ln_p_xy_all, &ln_p_yx_all).map(|v| (v, g)))
+                .collect();
+            prim_scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            if let Some(&(_, gp)) = prim_scored.first() {
+                if use_xy_primary {
+                    eval_yx(gp, &mut ln_p_yx_all);
+                } else if let Some(pv) = eval_xy(
+                    gp,
+                    &mut ln_p_xy_all,
+                    fuse_sole_winner_posteriors && g0_dir_gain >= 8.0,
+                ) {
+                    fused_post_xy = Some((gp, pv));
+                }
+            }
+        }
+    } else if n_reg >= 6
         && corridor_xy.is_anchored
         && corridor_xy.anchor_count >= 30
         && corridor_xy.est_f_shared >= 0.88
@@ -6002,7 +7746,7 @@ pub fn evaluate_pair_homology_prepared(
         let seed_g: Vec<usize> = ranked.iter().take(3).map(|&(_, g)| g).collect();
         for &g in &seed_g {
             if use_xy_primary {
-                eval_xy(g, &mut ln_p_xy_all);
+                let _ = eval_xy(g, &mut ln_p_xy_all, false);
             } else {
                 eval_yx(g, &mut ln_p_yx_all);
             }
@@ -6025,7 +7769,7 @@ pub fn evaluate_pair_homology_prepared(
         let neighs = [g_best.saturating_sub(1), (g_best + 1).min(n_reg - 1)];
         for &gn in &neighs {
             if use_xy_primary {
-                eval_xy(gn, &mut ln_p_xy_all);
+                let _ = eval_xy(gn, &mut ln_p_xy_all, false);
             } else {
                 eval_yx(gn, &mut ln_p_yx_all);
             }
@@ -6042,7 +7786,7 @@ pub fn evaluate_pair_homology_prepared(
                 if use_xy_primary {
                     eval_yx(gp, &mut ln_p_yx_all);
                 } else {
-                    eval_xy(gp, &mut ln_p_xy_all);
+                    let _ = eval_xy(gp, &mut ln_p_xy_all, false);
                 }
                 peak_cnt += 1;
             } else {
@@ -6086,7 +7830,7 @@ pub fn evaluate_pair_homology_prepared(
         initial_seed.sort_unstable();
         initial_seed.dedup();
         for &g in &initial_seed {
-            eval_xy(g, &mut ln_p_xy_all);
+            let _ = eval_xy(g, &mut ln_p_xy_all, false);
             eval_yx(g, &mut ln_p_yx_all);
         }
 
@@ -6105,12 +7849,12 @@ pub fn evaluate_pair_homology_prepared(
         neighbors.sort_unstable();
         neighbors.dedup();
         for g in neighbors {
-            eval_xy(g, &mut ln_p_xy_all);
+            let _ = eval_xy(g, &mut ln_p_xy_all, false);
             eval_yx(g, &mut ln_p_yx_all);
         }
     } else {
         for g in 0..n_reg {
-            eval_xy(g, &mut ln_p_xy_all);
+            let _ = eval_xy(g, &mut ln_p_xy_all, false);
             eval_yx(g, &mut ln_p_yx_all);
         }
     }
@@ -6222,6 +7966,44 @@ pub fn evaluate_pair_homology_prepared(
         active_regimes,
     };
 
+    if fuse_sole_winner_posteriors && !compute_posteriors {
+        if let Some((gp, post_vec)) = fused_post_xy {
+            if gp == best_g
+                && mdl_gain_nats >= 10.0
+                && post_vec.len() == corridor_xy.emit_offset[lx]
+            {
+                let hpost = res.homology_posterior;
+                let mut fine_edges = Vec::new();
+                let mut sum_fine = 0.0f64;
+                for i in 0..lx {
+                    let elo = corridor_xy.emit_lo[i];
+                    let ehi = corridor_xy.emit_hi[i];
+                    let eb = corridor_xy.emit_offset[i];
+                    for j in elo..ehi {
+                        let raw_p = post_vec[eb + (j - elo)];
+                        let p = raw_p * hpost;
+                        if p > 0.0 {
+                            sum_fine += p;
+                        }
+                        if p >= 0.01 || raw_p >= 0.015 {
+                            fine_edges.push(SparseHomologyEdge {
+                                idx_x: i,
+                                idx_y: j,
+                                posterior: p,
+                                cond_posterior: raw_p,
+                                cod_posterior: 0.0,
+                            });
+                        }
+                    }
+                }
+                res.est_f_shared = (2.0 * sum_fine / ((lx + ly) as f64)).clamp(0.02, 1.0);
+                fine_edges.shrink_to_fit();
+                res.fine_edges = fine_edges;
+                return (res, None);
+            }
+        }
+    }
+
     if compute_posteriors {
         populate_pair_posteriors_prepared(&mut res, &state, px, py, gc, tables);
     }
@@ -6278,4 +8060,47 @@ pub fn evaluate_pair_homology(
         fs_extra_nats,
     );
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transducer_fast_kraft_partition_bound() {
+        let regs = candidate_regimes(SeqMode::Codon);
+        let pairs = [
+            (10usize, 10usize),
+            (18, 18),
+            (18, 5),
+            (22, 20),
+            (42, 42),
+            (42, 38),
+            (65, 65),
+            (80, 60),
+            (80, 75),
+            (100, 99),
+            (150, 140),
+            (500, 100),
+            (1500, 1450),
+            (2500, 2400),
+        ];
+        for reg_idx in [0usize, 3, 7] {
+            let reg = regs[reg_idx];
+            for &(lx, ly) in &pairs {
+                let exact = compute_ln_path_partition(lx, ly, reg, PRIOR_MEAN_LEN);
+                let fast = compute_ln_path_partition_fast_kraft(lx, ly, reg, PRIOR_MEAN_LEN);
+                assert!(
+                    fast >= exact - 1e-6 && fast - exact <= 0.35,
+                    "Transducer Kraft bound mismatch at reg={} (lx={}, ly={}): exact={} fast={} diff={}",
+                    reg_idx,
+                    lx,
+                    ly,
+                    exact,
+                    fast,
+                    fast - exact
+                );
+            }
+        }
+    }
 }

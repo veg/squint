@@ -10,6 +10,7 @@ pub mod hybrid;
 pub mod mdl;
 pub mod models;
 pub mod multiseq;
+pub mod search;
 pub mod storage;
 pub mod transducer;
 

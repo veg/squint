@@ -432,16 +432,16 @@
       <section class="card" id="mental-model">
         <h2>1. The 2-Minute Mental Model</h2>
         <p>
-          Standard aligners squeeze every sequence into a single $N \times L$ rectangle. When cohorts include non-homologous decoys, accessory genes in one clade, or rapidly evolving loops past the homology horizon, forced alignment invents false positional homologies. SQUINT labels every region by the evolutionary scale at which alignment actually compresses the data:
+          Standard aligners squeeze every sequence into a single <i>N</i> &times; <i>L</i> rectangle. When cohorts include non-homologous decoys, accessory genes in one clade, or rapidly evolving loops past the homology horizon, forced alignment invents false positional homologies. SQUINT labels every region by the evolutionary scale at which alignment actually compresses the data:
         </p>
         <div class="scale-grid">
           <div class="scale-tile red">
             <span class="scale-badge" style="color:var(--red);">Component (K &gt; 1)</span>
-            <p>Disconnected gene families or decoys ($\Delta L_{\text{KT}} \le 0$). Export separately with <code>subset --component</code>.</p>
+            <p>Disconnected gene families or decoys (&Delta;<i>L</i><sub>KT</sub> &le; 0). Export separately with <code>subset --component</code>.</p>
           </div>
           <div class="scale-tile green">
             <span class="scale-badge" style="color:var(--green);">GlobalFine</span>
-            <p>1-to-1 residue/codon core spanning the whole component. Ideal backbone for trees &amp; gene-wide $dN/dS$.</p>
+            <p>1-to-1 residue/codon core spanning the whole component. Ideal backbone for trees &amp; gene-wide <i>dN/dS</i>.</p>
           </div>
           <div class="scale-tile blue">
             <span class="scale-badge" style="color:var(--blue);">CladeLocalFine</span>
@@ -632,7 +632,7 @@ PY</pre>
       <section class="card" id="horizon-bubbles">
         <h2>6. What to Do With Anchored Horizon Bubbles (<code>HorizonBubbleReport</code>)</h2>
         <p>
-          Inside a <strong>Horizon Bubble</strong>, 1-to-1 column correspondence has dissolved ($P_{\text{fine}} \le 0.50$), so SQUINT avoids hallucinating gaps and instead stores exact unaligned <code>local_seq_idx:start:len</code> intervals anchored inside the merge step (<code>token_step = 3</code> for codon, <code>1</code> for protein/DNA). Use Python's built-in <code>sqlite3</code> to extract intact bubble subsequences for composition, charge, disorder, glycosylation sequon, or protein language model analysis:
+          Inside a <strong>Horizon Bubble</strong>, 1-to-1 column correspondence has dissolved (<i>P</i><sub>fine</sub> &le; 0.50), so SQUINT avoids hallucinating gaps and instead stores exact unaligned <code>local_seq_idx:start:len</code> intervals anchored inside the merge step (<code>token_step = 3</code> for codon, <code>1</code> for protein/DNA). Use Python's built-in <code>sqlite3</code> to extract intact bubble subsequences for composition, charge, disorder, glycosylation sequon, or protein language model analysis:
         </p>
         <div class="code-wrap">
           <div class="code-head"><span>python3 • extract intact Horizon Bubbles to FASTA &amp; CSV</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
@@ -678,7 +678,7 @@ PY</pre>
           <strong>JSON Option:</strong> Passing <code>-j ledger.json</code> stores the exact same intervals in <code>components[c]["horizon_bubbles"]</code> alongside <code>unaligned_seqs</code> — useful in notebooks or JavaScript/R pipelines without SQLite.
         </div>
         <h3>Scale-Aware Ancestral Sequences &amp; Profiles (<code>squint ancestors</code>)</h3>
-        <p>SQUINT carries hierarchy boundaries directly into marginal <strong>Inside&ndash;Outside ancestral state reconstruction</strong>: positional <code>GlobalFine</code> and <code>CladeLocalFine</code> cores use empirical Bayes posteriors (4-rate &Gamma; under JTT/K2P or the 61-state codon generator with ML branch lengths &amp; &omega;, plus optional <code>--tree fixed.nwk</code>), ancestors outside a clade-restricted module abstain with <code>-</code> rather than fabricating homology, and unaligned <strong>Horizon Bubbles</strong> report non-positional length, hydropathy, net charge, and dominant biophysical class profiles across splits.</p>
+        <p>SQUINT carries hierarchy boundaries directly into marginal <strong>Inside&ndash;Outside ancestral state reconstruction</strong>: positional <code>GlobalFine</code> and <code>CladeLocalFine</code> cores use empirical-matrix-free empirical Bayes rate mixtures (4-rate &times; 8-niche mechanistic physicochemical model for Protein, 4-rate HKY85-like nucleotide model for DNA/Hybrid, or 4-rate telescoping sense-codon model honoring the archive&rsquo;s NCBI genetic code with ML branch lengths &amp; synonymous/nonsynonymous ratio <code>syn_ratio</code>, plus optional <code>--tree fixed.nwk</code>), ancestors outside a clade-restricted module abstain with <code>.</code> / <code>...</code> (distinct from in-clade deletion gaps <code>-</code> / <code>---</code>) rather than fabricating homology, and unaligned <strong>Horizon Bubbles</strong> report non-positional length, hydropathy, net charge (or GC/purine for DNA), and dominant biophysical class profiles across splits.</p>
         <div class="code-wrap">
           <div class="code-head"><span>Bash &mdash; CLI ancestral reconstruction (inline or from archive)</span><button class="copy-btn" onclick="copyCode(this)">Copy</button></div>
           <pre>./target/release/squint docs/examples/cd2_homolog.fa --mode codon \
@@ -695,8 +695,8 @@ PY</pre>
         <p>Every workflow in this tutorial is also interactive at <a href="./index.html"><code>https://veg.github.io/squint/</code></a> — all alignment computation runs client-side inside a dedicated Web Worker:</p>
         <ol>
           <li><strong>Start:</strong> Choose a curated preset (or upload FASTA/NEXUS/PHYLIP/<code>.hnex</code>, paste sequences, or stream directly from NCBI/ENA/GitHub).</li>
-          <li><strong>Stage 0 (QA):</strong> Audit sequence lengths, frames, reverse strands, and the Fixed-Share $M_0$ complexity baseline.</li>
-          <li><strong>Stage 1 (Components):</strong> Examine disconnected components ($K \ge 1$), MDL gains, repaired frameshifts, and clickable guide-tree clades.</li>
+          <li><strong>Stage 0 (QA):</strong> Audit sequence lengths, frames, reverse strands, and the Fixed-Share <i>M</i><sub>0</sub> complexity baseline.</li>
+          <li><strong>Stage 1 (Components):</strong> Examine disconnected components (<i>K</i> &ge; 1), MDL gains, repaired frameshifts, and clickable guide-tree clades.</li>
           <li><strong>Stage 2 (Alignment):</strong> Pan the color-coded matrix (<code>GlobalFine</code>, <code>CladeLocalFine</code>, <code>LineagePrivate</code>), toggle universal-core filtering, and inspect every Horizon Bubble interval.</li>
           <li><strong>Stage 3 (Dossier):</strong> Run the in-browser <strong>Surgical Subsetter</strong> (by component, clade node, taxon list, or coordinate window), launch <strong>Scale-Aware Ancestral Sequences &amp; Profiles</strong> (MAP sequences, uncertain site posteriors, and Horizon Bubble biophysical profiles), and export <code>.anc.fa</code>, <code>.state.tsv</code>, <code>.hnex</code>, JSON, or standalone HTML dossiers.</li>
         </ol>
@@ -713,7 +713,7 @@ PY</pre>
               <tr><td>Align + indexed archive + JSON</td><td><code>squint in.fa --mode codon -o out.fa --hdb out.hdb --hnex out.hnex -j out.json</code></td></tr>
               <tr><td>Inspect components, clades &amp; bubbles</td><td><code>squint inspect out.hdb</code></td></tr>
               <tr><td>Extract universal gap-clean core</td><td><code>squint subset out.hdb --scale global-core -o core.fa</code></td></tr>
-              <tr><td>Isolate one component ($K&gt;1$)</td><td><code>squint subset out.hdb --component 0 -o comp0.fa</code></td></tr>
+              <tr><td>Isolate one component (<i>K</i> &gt; 1)</td><td><code>squint subset out.hdb --component 0 -o comp0.fa</code></td></tr>
               <tr><td>Extract clade-restricted block + clade</td><td><code>squint subset out.hdb --clade N12 -o clade.fa</code></td></tr>
               <tr><td>Slice 1-based genomic region</td><td><code>squint subset out.hdb --region SeqID:1-300 -o region.fa</code></td></tr>
               <tr><td>Lossless format conversion</td><td><code>squint convert out.hnex -o out.hdb</code></td></tr>

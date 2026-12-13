@@ -1,5 +1,10 @@
 # SQUINT
 
+[![bioRxiv](https://img.shields.io/badge/bioRxiv-10.64898%2F2026.12.11.773213v1-b31b1b.svg)](https://www.biorxiv.org/content/10.64898/2026.12.11.773213v1)
+[![Zenodo](https://img.shields.io/badge/Zenodo-10.5281%2Fzenodo.24884497-1682d4.svg)](https://doi.org/10.5281/zenodo.24884497)
+[![Hugging Face Dataset](https://img.shields.io/badge/Hugging%20Face-TOGA2%20%C3%97%20SQUINT-ffd21e.svg)](https://doi.org/10.57967/hf/12194)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 **SQUINT** (*Scale-Quotiented Unaligned-Interval Network Transducer*) is a parameter-free, Minimum Description Length (MDL) multi-scale sequence homology and provenance engine written in Rust.
 
 Conventional multiple sequence aligners (`MAFFT`, `MUSCLE`, `Clustal Omega`) force every input cohort into a single global rectangular $N \times L$ character matrix parameterized by empirical substitution matrices (`BLOSUM`, `LG08`, `PAM`). When sequences contain non-homologous decoys, lineage-specific accessory genes, divergent hypervariable loops, rearranged loci, or sequence divergence past the homology horizon, forced rectangular alignment hallucinates false positional homologies rather than abstaining.
@@ -227,6 +232,25 @@ wasm-pack build --target web --release --no-pack --out-dir docs/pkg
 │   ├── lib.rs                  # Public library exports, WASM bindings & 55 unit/integration tests
 │   └── main.rs                 # CLI entrypoint (align, index, search, ancestors, convert, subset, inspect)
 └── benchmarks/                 # Self-contained benchmark harnesses, fixtures, CSV/JSON summaries, plots
+```
+
+---
+
+## Citation
+
+If you use **SQUINT**, please cite our preprint:
+
+> Kosakovsky Pond, S. L., Frost, S. D. W., Kosakovsky Pond, S. J., Chikina, M., Clark, N. L., Enard, D., Kumar, S., Lynch, V. J., MacLean, O. A., Makova, K. D., Robertson, D. L., Lytras, S., Martin, D. P., & Nekrutenko, A. (2026). **Lossless compression resolves a multi-scale hierarchy of sequence homology.** *bioRxiv*, [https://doi.org/10.64898/2026.12.11.773213](https://www.biorxiv.org/content/10.64898/2026.12.11.773213v1).
+
+```bibtex
+@article{kosakovskypond2026squint,
+  title   = {Lossless compression resolves a multi-scale hierarchy of sequence homology},
+  author  = {Kosakovsky Pond, Sergei L. and Frost, Simon D. W. and Kosakovsky Pond, Stephanie J. and Chikina, Maria and Clark, Nathan L. and Enard, David and Kumar, Sudhir and Lynch, Vincent J. and MacLean, Oscar A. and Makova, Kateryna D. and Robertson, David L. and Lytras, Spyros and Martin, Darren P. and Nekrutenko, Anton},
+  journal = {bioRxiv},
+  year    = {2026},
+  doi     = {10.64898/2026.12.11.773213},
+  url     = {https://www.biorxiv.org/content/10.64898/2026.12.11.773213v1}
+}
 ```
 
 ---

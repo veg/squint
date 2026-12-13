@@ -12,6 +12,7 @@ Supplementary Fig. S6 — Cross-Genus & Family-Wide Viral Deep-Horizon Dissectio
 
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import sqlite3
@@ -59,11 +60,11 @@ PLUM       = "#6C5B7B"
 CRIMSON    = "#9E2A2B"
 CRIMSON_BG = "#F8E7E7"
 
-ROOT = Path("/Users/sergei/Projects/alignments")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 COV_DIR = ROOT / "benchmarks/viral_deep_horizon/corona_and_ha"
 ANE_DIR = ROOT / "benchmarks/viral_deep_horizon/anelloviridae"
 OUT_DIR = ROOT / "paper/figures"
-ART_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ART_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 
 def read_fa(path: Path) -> dict[str, str]:
@@ -341,9 +342,11 @@ def main():
     png_out = OUT_DIR / "figS6_viral_deep_horizon.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ART_DIR / "figS6_viral_deep_horizon.png")
+    if ART_DIR is not None:
+        ART_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ART_DIR / "figS6_viral_deep_horizon.png")
     plt.close(fig)
-    print(f"Wrote {pdf_out} and {ART_DIR / 'figS6_viral_deep_horizon.png'}")
+    print(f"Wrote {pdf_out} and {(ART_DIR / 'figS6_viral_deep_horizon.png') if ART_DIR is not None else png_out}")
 
 
 if __name__ == "__main__":

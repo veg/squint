@@ -13,6 +13,7 @@ Reads 100% authentic verified outputs from:
 from __future__ import annotations
 
 import csv
+import os
 import json
 import shutil
 from pathlib import Path
@@ -22,12 +23,13 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
 import numpy as np
 
-TOGA_DIR = Path("/Users/sergei/Projects/alignments/benchmarks/toga2_human_genetics")
-HG_JSON = Path("/Users/sergei/Projects/alignments/benchmarks/horizon_experiments/human_genetics_audit/human_genetics_summary.json")
-BA_TABLES = Path("/Users/sergei/Projects/alignments/benchmarks/horizon_experiments/biological_anatomy/tables")
-OUT_PDF = Path("/Users/sergei/Projects/alignments/paper/figures/fig7_human_genetics.pdf")
-OUT_PNG = Path("/Users/sergei/Projects/alignments/paper/figures/fig7_human_genetics.png")
-ART_PNG = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc/human_genetics_tufte.png")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
+TOGA_DIR = ROOT / "benchmarks/toga2_human_genetics"
+HG_JSON = ROOT / "benchmarks/horizon_experiments/human_genetics_audit/human_genetics_summary.json"
+BA_TABLES = ROOT / "benchmarks/horizon_experiments/biological_anatomy/tables"
+OUT_PDF = ROOT / "paper/figures/fig7_human_genetics.pdf"
+OUT_PNG = ROOT / "paper/figures/fig7_human_genetics.png"
+ART_PNG = Path(os.environ["SQUINT_ARTIFACT_DIR"]) / "human_genetics_tufte.png" if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 mpl.rcParams.update({
     "font.family": "sans-serif",
@@ -327,7 +329,9 @@ def main():
     fig.savefig(OUT_PDF, bbox_inches="tight")
     fig.savefig(OUT_PNG, dpi=320, bbox_inches="tight")
     plt.close(fig)
-    shutil.copy(OUT_PNG, ART_PNG)
+    if ART_PNG is not None:
+        ART_PNG.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(OUT_PNG, ART_PNG)
     print("Wrote:", OUT_PDF, OUT_PNG, ART_PNG)
 
 

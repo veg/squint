@@ -498,7 +498,17 @@ def run_dataset_task(task: tuple[Any, ...]) -> list[dict[str, Any]]:
 
                 elif tool == "muscle":
                     out_fa = tmp / "muscle.fa"
-                    cmd = ["muscle", "-in", str(inp_path), "-out", str(out_fa), "-quiet"]
+                    try:
+                        ver = subprocess.run(["muscle", "-version"], capture_output=True, text=True)
+                        vtxt = (ver.stdout + ver.stderr).lower()
+                        is_v5 = ("muscle 5" in vtxt) or ("muscle v5" in vtxt)
+                    except OSError:
+                        is_v5 = False
+                    cmd = (
+                        ["muscle", "-align", str(inp_path), "-output", str(out_fa), "-threads", "1"]
+                        if is_v5
+                        else ["muscle", "-in", str(inp_path), "-out", str(out_fa), "-quiet"]
+                    )
                     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT_S)
                     base["runtime_s"] = time.perf_counter() - t0
                     if proc.returncode != 0:

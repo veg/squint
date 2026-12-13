@@ -9,6 +9,7 @@ Reads 100% authentic verified outputs from:
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 from pathlib import Path
@@ -18,11 +19,12 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
 import numpy as np
 
-NG_SUM = Path("/Users/sergei/Projects/alignments/benchmarks/horizon_experiments/novel_grammars/novel_grammars_summary.json")
-NG_CTRL = Path("/Users/sergei/Projects/alignments/benchmarks/horizon_experiments/novel_grammars/novel_grammars_controls_and_figdata.json")
-OUT_PDF = Path("/Users/sergei/Projects/alignments/paper/figures/figS8_novel_grammars.pdf")
-OUT_PNG = Path("/Users/sergei/Projects/alignments/paper/figures/figS8_novel_grammars.png")
-ART_PNG = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc/figS8_novel_grammars.png")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
+NG_SUM = ROOT / "benchmarks/horizon_experiments/novel_grammars/novel_grammars_summary.json"
+NG_CTRL = ROOT / "benchmarks/horizon_experiments/novel_grammars/novel_grammars_controls_and_figdata.json"
+OUT_PDF = ROOT / "paper/figures/figS8_novel_grammars.pdf"
+OUT_PNG = ROOT / "paper/figures/figS8_novel_grammars.png"
+ART_PNG = Path(os.environ["SQUINT_ARTIFACT_DIR"]) / "figS8_novel_grammars.png" if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 mpl.rcParams.update({
     "font.family": "sans-serif",
@@ -340,7 +342,9 @@ def main():
     fig.savefig(OUT_PDF, bbox_inches="tight")
     fig.savefig(OUT_PNG, dpi=300, bbox_inches="tight")
     plt.close(fig)
-    shutil.copy(OUT_PNG, ART_PNG)
+    if ART_PNG is not None:
+        ART_PNG.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(OUT_PNG, ART_PNG)
     print("Wrote:", OUT_PDF, OUT_PNG, ART_PNG)
 
 

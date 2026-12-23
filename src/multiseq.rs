@@ -6123,7 +6123,17 @@ pub fn analyze_unaligned_cohort(
     raw_seqs: &[RawSeq],
     explicit_mode: Option<SeqMode>,
 ) -> CohortHomologyLedger {
-    let gc = GeneticCode::for_cohort(raw_seqs);
+    analyze_unaligned_cohort_with_code(raw_seqs, explicit_mode, None)
+}
+
+/// Run the complete Multi-Sequence MDL Provenance & Joint Phylogeny Engine with an optional
+/// explicit genetic code override (e.g. `GeneticCode::mitochondrial_tga_trp()`).
+pub fn analyze_unaligned_cohort_with_code(
+    raw_seqs: &[RawSeq],
+    explicit_mode: Option<SeqMode>,
+    gc_override: Option<crate::alphabet::GeneticCode>,
+) -> CohortHomologyLedger {
+    let gc = gc_override.unwrap_or_else(|| GeneticCode::for_cohort(raw_seqs));
     let mode = explicit_mode.unwrap_or_else(|| detect_seq_mode(raw_seqs, &gc));
     let mut seqs: Vec<EncodedSeq> = raw_seqs
         .iter()

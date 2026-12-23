@@ -68,12 +68,30 @@ impl SeedMode {
     }
 
     fn from_u8(v: u8) -> Result<Self, String> {
-        match v {
+        match v & 0x7f {
             0 => Ok(Self::Auto),
             1 => Ok(Self::Nt),
             2 => Ok(Self::Aa6),
             3 => Ok(Self::Both),
             _ => Err(format!("Invalid SeedMode byte {v} in .sqi header")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AaAlphabet {
+    Biophys8,
+    Murphy10,
+}
+
+impl AaAlphabet {
+    pub fn parse_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "biophys8" | "biophys" | "dayhoff8" | "8" => Ok(Self::Biophys8),
+            "murphy10" | "murphy" | "10" => Ok(Self::Murphy10),
+            other => Err(format!(
+                "Unknown --aa-alphabet '{other}': expected biophys8|murphy10"
+            )),
         }
     }
 }
@@ -222,6 +240,8 @@ pub struct IndexOptions {
     pub aa_k: usize,
     pub aa_w: usize,
     pub max_occ: usize,
+    pub unbounded_max_occ: bool,
+    pub aa_alphabet: AaAlphabet,
     pub hdb_target: HdbTargetPolicy,
     pub mito_tga_trp: bool,
 }
@@ -236,6 +256,8 @@ impl Default for IndexOptions {
             aa_k: 10,
             aa_w: 5,
             max_occ: 0,
+            unbounded_max_occ: false,
+            aa_alphabet: AaAlphabet::Biophys8,
             hdb_target: HdbTargetPolicy::Auto,
             mito_tga_trp: false,
         }
@@ -248,6 +270,7 @@ pub struct SearchOptions {
     pub seed_mode: SeedMode,
     pub strand: StrandMode,
     pub min_ka: f64,
+    pub allow_missing_ka: bool,
     pub min_len: usize,
     pub min_mdl: f64,
     pub min_margin: f64,
@@ -267,6 +290,7 @@ impl Default for SearchOptions {
             seed_mode: SeedMode::Auto,
             strand: StrandMode::Both,
             min_ka: 0.0,
+            allow_missing_ka: false,
             min_len: 0,
             min_mdl: 10.0,
             min_margin: 10.0,
@@ -528,6 +552,42 @@ fn nt_2bit_unambig(b: u8) -> Option<u8> {
     }
 }
 
+#[inline]
+fn is_informative_nt_kmer(fwd: u64, k: usize, mask: u64) -> bool {
+    if k < 12 {
+        return true;
+    }
+    let m55 = 0x5555_5555_5555_5555u64 & mask;
+    let e = fwd & m55;
+    let o = (fwd >> 1) & m55;
+    let c_t = (e & o).count_ones() as usize;
+    let c_g = ((m55 ^ e) & o).count_ones() as usize;
+    let c_c = (e & (m55 ^ o)).count_ones() as usize;
+    let c_a = k - c_t - c_g - c_c;
+    let max_base = c_a.max(c_c).max(c_g).max(c_t);
+    if max_base * 100 >= k * 85 {
+        return false;
+    }
+    let mask_p2 = (1u64 << (2 * (k - 2))) - 1;
+    let diff_p2 = (fwd ^ (fwd >> 4)) & mask_p2;
+    let m55_p2 = 0x5555_5555_5555_5555u64 & mask_p2;
+    let p2_mm = ((diff_p2 | (diff_p2 >> 1)) & m55_p2).count_ones() as usize;
+    if p2_mm * 100 <= (k - 2) * 15 {
+        return false;
+    }
+    // Reject exact short-period tandem repeats (`p = 3..=min(8, k/2)`, e.g. `(CAG)n`, `(CACACTG)n`)
+    let max_p = 8usize.min(k / 2);
+    for p in 3..=max_p {
+        let ov = k - p;
+        let mp = (1u64 << (2 * ov)) - 1;
+        let dp = (fwd ^ (fwd >> (2 * p))) & mp;
+        if dp == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Extract canonical `(hash_key, start_pos, parity)` nucleotide minimizers over `(k, w)`.
 /// `hash_key = splitmix64(canon_kmer)` is strictly bijective on `u64` (zero hash collisions)
 /// and uniformly distributed across top-16-bit buckets.
@@ -541,7 +601,7 @@ pub fn extract_nt_minimizers(seq: &[u8], k: usize, w: usize, out: &mut Vec<(u64,
     let mask: u64 = if k == 32 { u64::MAX } else { (1u64 << (2 * k)) - 1 };
     let rc_shift = 2 * (k - 1);
 
-    // Collect valid k-mers `(hash, start_pos, parity)`
+    // Collect valid informative k-mers `(hash, start_pos, parity)`
     let mut kmers: Vec<(u64, u32, u8)> = Vec::with_capacity(seq.len().saturating_sub(k) + 1);
     let mut fwd: u64 = 0;
     let mut rc: u64 = 0;
@@ -553,7 +613,7 @@ pub fn extract_nt_minimizers(seq: &[u8], k: usize, w: usize, out: &mut Vec<(u64,
             fwd = ((fwd << 2) | v64) & mask;
             rc = (rc >> 2) | (comp64 << rc_shift);
             run += 1;
-            if run >= k {
+            if run >= k && is_informative_nt_kmer(fwd, k, mask) {
                 let start = (idx + 1 - k) as u32;
                 let (canon, parity) = if fwd <= rc { (fwd, 0u8) } else { (rc, 1u8) };
                 kmers.push((splitmix64(canon), start, parity));
@@ -619,7 +679,57 @@ const AA_TO_SEED8: [u8; 20] = [
     2, // Y -> Aromatic
 ];
 
-/// Reject low-complexity homopolymer/simple-repeat 3-bit k-mers where one class occupies >= 70% of residues.
+/// Canonical Murphy-10 reduced amino-acid alphabet (`4` bits/residue, `10^8 = 100M` keyspace):
+/// `0: LVIM`, `1: FYW`, `2: AST`, `3: ED`, `4: KR`, `5: NQ`, `6: C`, `7: G`, `8: H`, `9: P`.
+const AA_TO_MURPHY10: [u8; 20] = [
+    2, // A -> AST
+    6, // C -> C
+    3, // D -> ED
+    3, // E -> ED
+    1, // F -> FYW
+    7, // G -> G
+    8, // H -> H
+    0, // I -> LVIM
+    4, // K -> KR
+    0, // L -> LVIM
+    0, // M -> LVIM
+    5, // N -> NQ
+    9, // P -> P
+    5, // Q -> NQ
+    4, // R -> KR
+    2, // S -> AST
+    2, // T -> AST
+    0, // V -> LVIM
+    1, // W -> FYW
+    1, // Y -> FYW
+];
+
+const N_LOG2_N: [f64; 21] = [
+    0.0,
+    0.0,
+    2.0,
+    4.754887502163468,
+    8.0,
+    11.60964047443681,
+    15.509775004326936,
+    19.65148445440323,
+    24.0,
+    28.52932501298081,
+    33.21928094887362,
+    38.05374780501027,
+    43.01955000865387,
+    48.1057163358342,
+    53.30296890880646,
+    58.60335893412778,
+    64.0,
+    69.48686830125577,
+    75.05865002596162,
+    80.71062275542812,
+    86.43856189774725,
+];
+
+/// Reject low-complexity homopolymer/simple-repeat 3-bit k-mers where one class occupies >= 70%
+/// of residues, fewer than 3 distinct classes appear (for `aa_k >= 6`), or Shannon entropy < 1.25 bits.
 #[inline]
 fn is_informative_3bit_kmer(mut key: u64, aa_k: usize) -> bool {
     let _ = AA_TO_BIOPHYS;
@@ -633,7 +743,51 @@ fn is_informative_3bit_kmer(mut key: u64, aa_k: usize) -> bool {
         }
         key >>= 3;
     }
-    true
+    let mut distinct = 0usize;
+    let mut sum_nlogn = 0.0f64;
+    for &cnt in &counts {
+        if cnt > 0 {
+            distinct += 1;
+            sum_nlogn += N_LOG2_N[cnt as usize];
+        }
+    }
+    if aa_k >= 6 && distinct < 3 {
+        return false;
+    }
+    let h = (N_LOG2_N[aa_k] - sum_nlogn) / (aa_k as f64);
+    h >= 1.25 - 1e-9
+}
+
+/// Reject low-complexity 4-bit Murphy-10 k-mers where one class occupies >= 70% of residues,
+/// fewer than 3 distinct classes appear (for `aa_k >= 6`), or Shannon entropy < 1.45 bits.
+#[inline]
+fn is_informative_4bit_kmer(mut key: u64, aa_k: usize) -> bool {
+    let mut counts = [0u8; 10];
+    let max_allowed = ((aa_k * 7 + 9) / 10).max(3) as u8;
+    for _ in 0..aa_k {
+        let c = (key & 15) as usize;
+        if c >= 10 {
+            return false;
+        }
+        counts[c] += 1;
+        if counts[c] >= max_allowed {
+            return false;
+        }
+        key >>= 4;
+    }
+    let mut distinct = 0usize;
+    let mut sum_nlogn = 0.0f64;
+    for &cnt in &counts {
+        if cnt > 0 {
+            distinct += 1;
+            sum_nlogn += N_LOG2_N[cnt as usize];
+        }
+    }
+    if aa_k >= 6 && distinct < 3 {
+        return false;
+    }
+    let h = (N_LOG2_N[aa_k] - sum_nlogn) / (aa_k as f64);
+    h >= 1.45 - 1e-9
 }
 
 /// Extract physicochemical 8-class (`3` bits/residue) minimizers `(hash_key, aa_pos)`
@@ -644,24 +798,45 @@ pub fn extract_biophys_minimizers_from_aa(
     aa_w: usize,
     out: &mut Vec<(u64, u32)>,
 ) {
+    extract_aa_minimizers_from_aa(aa_seq, aa_k, aa_w, AaAlphabet::Biophys8, out);
+}
+
+/// Extract reduced-alphabet (`biophys8` 3-bit or `murphy10` 4-bit) minimizers `(hash_key, aa_pos)`
+/// from an amino-acid index slice (`0..20` valid AA, `>= 20` stop/ambiguous breaks k-mer).
+pub fn extract_aa_minimizers_from_aa(
+    aa_seq: &[u8],
+    aa_k: usize,
+    aa_w: usize,
+    alphabet: AaAlphabet,
+    out: &mut Vec<(u64, u32)>,
+) {
     out.clear();
-    let aa_k = aa_k.clamp(4, 20);
+    let (bits, max_k, table, salt): (usize, usize, &[u8; 20], u64) = match alphabet {
+        AaAlphabet::Biophys8 => (3, 20, &AA_TO_SEED8, 0x55aa_55aa_55aa_55aa),
+        AaAlphabet::Murphy10 => (4, 15, &AA_TO_MURPHY10, 0xa53c_9e17_55aa_1357),
+    };
+    let aa_k = aa_k.clamp(4, max_k);
     let aa_w = aa_w.max(1);
     if aa_seq.len() < aa_k {
         return;
     }
-    let mask: u64 = (1u64 << (3 * aa_k)) - 1;
+    let mask: u64 = (1u64 << (bits * aa_k)) - 1;
     let mut kmers: Vec<(u64, u32)> = Vec::with_capacity(aa_seq.len().saturating_sub(aa_k) + 1);
     let mut key: u64 = 0;
     let mut run = 0usize;
     for (idx, &aa) in aa_seq.iter().enumerate() {
         if (aa as usize) < 20 {
-            let cls = AA_TO_SEED8[aa as usize] as u64;
-            key = ((key << 3) | cls) & mask;
+            let cls = table[aa as usize] as u64;
+            key = ((key << bits) | cls) & mask;
             run += 1;
-            if run >= aa_k && is_informative_3bit_kmer(key, aa_k) {
+            let ok = if alphabet == AaAlphabet::Biophys8 {
+                is_informative_3bit_kmer(key, aa_k)
+            } else {
+                is_informative_4bit_kmer(key, aa_k)
+            };
+            if run >= aa_k && ok {
                 let start = (idx + 1 - aa_k) as u32;
-                kmers.push((splitmix64(key ^ 0x55aa_55aa_55aa_55aa), start));
+                kmers.push((splitmix64(key ^ salt), start));
             }
         } else {
             key = 0;
@@ -694,37 +869,72 @@ pub fn extract_biophys_minimizers_from_aa(
     }
 }
 
-/// Build a 64-entry direct lookup table mapping 6-bit sense triplets (`0..64`) to 8-class code
-/// `0..8` (or `255` for stop codons).
-fn build_triplet64_to_biophys(gc: &GeneticCode) -> [u8; 64] {
+/// Build a 64-entry direct lookup table mapping 6-bit sense triplets (`0..64`) to reduced-alphabet
+/// class code (`0..8` for `Biophys8`, `0..10` for `Murphy10`, or `255` for stop codons).
+fn build_triplet64_to_aa_seed(gc: &GeneticCode, alphabet: AaAlphabet) -> [u8; 64] {
+    let table = match alphabet {
+        AaAlphabet::Biophys8 => &AA_TO_SEED8,
+        AaAlphabet::Murphy10 => &AA_TO_MURPHY10,
+    };
     let mut lut = [255u8; 64];
     for t in 0..64usize {
         if let Some(s) = gc.triplet_to_sense[t] {
             let aa = gc.sense_to_aa[s as usize] as usize;
-            lut[t] = AA_TO_SEED8[aa];
+            lut[t] = table[aa];
         }
     }
     lut
 }
 
-/// Zero-intermediate-string 3-frame biophysical minimizer extraction on an oriented nucleotide slice.
+#[allow(dead_code)]
+fn build_triplet64_to_biophys(gc: &GeneticCode) -> [u8; 64] {
+    build_triplet64_to_aa_seed(gc, AaAlphabet::Biophys8)
+}
+
+/// Detect exact short-period nucleotide tandem repeats (`p = 1..=8`, e.g. `(CACACTG)n` or `(CA)n`)
+/// in a 16-nt rolling 2-bit window (`win16`).
+#[inline]
+fn is_nt_tandem_repeat_16(win16: u32) -> bool {
+    for p in 1..=8usize {
+        let ov = 16 - p;
+        let m = (1u32 << (2 * ov)) - 1;
+        let diff = (win16 ^ (win16 >> (2 * p))) & m;
+        if p <= 2 {
+            let mm = ((diff | (diff >> 1)) & (0x5555_5555u32 & m)).count_ones();
+            if mm <= 1 {
+                return true;
+            }
+        } else if diff == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-intermediate-string 3-frame reduced-alphabet minimizer extraction on an oriented nucleotide slice.
 /// Appends `(hash_key, oriented_nt_pos)` across frames `0, 1, 2`.
-fn extract_3frame_biophys_minimizers_nt(
+fn extract_3frame_aa_minimizers_nt(
     oriented_nt: &[u8],
     lut64: &[u8; 64],
     aa_k: usize,
     aa_w: usize,
+    alphabet: AaAlphabet,
     out: &mut Vec<(u64, u32)>,
 ) {
-    let aa_k = aa_k.clamp(4, 20);
+    let (bits, max_k, n_cls, salt): (usize, usize, u8, u64) = match alphabet {
+        AaAlphabet::Biophys8 => (3, 20, 8, 0x55aa_55aa_55aa_55aa),
+        AaAlphabet::Murphy10 => (4, 15, 10, 0xa53c_9e17_55aa_1357),
+    };
+    let aa_k = aa_k.clamp(4, max_k);
     let aa_w = aa_w.max(1);
     if oriented_nt.len() < 3 * aa_k {
         return;
     }
-    let mask: u64 = (1u64 << (3 * aa_k)) - 1;
+    let mask: u64 = (1u64 << (bits * aa_k)) - 1;
     let mut f_key = [0u64; 3];
     let mut f_run = [0usize; 3];
     let mut trip: usize = 0;
+    let mut win16: u32 = 0;
     let mut nt_run = 0usize;
     let mut f = 0usize;
 
@@ -737,7 +947,13 @@ fn extract_3frame_biophys_minimizers_nt(
         for (idx, &b) in oriented_nt.iter().enumerate() {
             if let Some(v) = nt_2bit_unambig(b) {
                 trip = ((trip << 2) | (v as usize)) & 63;
+                win16 = (win16 << 2) | (v as u32);
                 nt_run += 1;
+                if nt_run >= 16 && is_nt_tandem_repeat_16(win16) {
+                    f_key = [0; 3];
+                    f_run = [0; 3];
+                    continue;
+                }
                 if nt_run >= 3 {
                     let cod_start = idx - 2;
                     if nt_run == 3 {
@@ -749,12 +965,17 @@ fn extract_3frame_biophys_minimizers_nt(
                         }
                     }
                     let cls = lut64[trip];
-                    if cls < 8 {
-                        f_key[f] = ((f_key[f] << 3) | (cls as u64)) & mask;
+                    if cls < n_cls {
+                        f_key[f] = ((f_key[f] << bits) | (cls as u64)) & mask;
                         f_run[f] += 1;
-                        if f_run[f] >= aa_k && is_informative_3bit_kmer(f_key[f], aa_k) {
+                        let ok = if alphabet == AaAlphabet::Biophys8 {
+                            is_informative_3bit_kmer(f_key[f], aa_k)
+                        } else {
+                            is_informative_4bit_kmer(f_key[f], aa_k)
+                        };
+                        if f_run[f] >= aa_k && ok {
                             let kmer_nt_start = (cod_start + 3 - 3 * aa_k) as u32;
-                            let h = splitmix64(f_key[f] ^ 0x55aa_55aa_55aa_55aa);
+                            let h = splitmix64(f_key[f] ^ salt);
                             ring[f][rpos[f]] = (h, kmer_nt_start);
                             let next_rp = rpos[f] + 1;
                             rpos[f] = if next_rp == aa_w { 0 } else { next_rp };
@@ -786,6 +1007,7 @@ fn extract_3frame_biophys_minimizers_nt(
                 }
             } else {
                 trip = 0;
+                win16 = 0;
                 nt_run = 0;
                 f_key = [0; 3];
                 f_run = [0; 3];
@@ -815,7 +1037,13 @@ fn extract_3frame_biophys_minimizers_nt(
     for (idx, &b) in oriented_nt.iter().enumerate() {
         if let Some(v) = nt_2bit_unambig(b) {
             trip = ((trip << 2) | (v as usize)) & 63;
+            win16 = (win16 << 2) | (v as u32);
             nt_run += 1;
+            if nt_run >= 16 && is_nt_tandem_repeat_16(win16) {
+                f_key = [0; 3];
+                f_run = [0; 3];
+                continue;
+            }
             if nt_run >= 3 {
                 let cod_start = idx - 2;
                 if nt_run == 3 {
@@ -827,12 +1055,17 @@ fn extract_3frame_biophys_minimizers_nt(
                     }
                 }
                 let cls = lut64[trip];
-                if cls < 8 {
-                    f_key[f] = ((f_key[f] << 3) | (cls as u64)) & mask;
+                if cls < n_cls {
+                    f_key[f] = ((f_key[f] << bits) | (cls as u64)) & mask;
                     f_run[f] += 1;
-                    if f_run[f] >= aa_k && is_informative_3bit_kmer(f_key[f], aa_k) {
+                    let ok = if alphabet == AaAlphabet::Biophys8 {
+                        is_informative_3bit_kmer(f_key[f], aa_k)
+                    } else {
+                        is_informative_4bit_kmer(f_key[f], aa_k)
+                    };
+                    if f_run[f] >= aa_k && ok {
                         let kmer_nt_start = (cod_start + 3 - 3 * aa_k) as u32;
-                        let h = splitmix64(f_key[f] ^ 0x55aa_55aa_55aa_55aa);
+                        let h = splitmix64(f_key[f] ^ salt);
                         frame_kmers[f].push((h, kmer_nt_start));
                     }
                 } else {
@@ -842,6 +1075,7 @@ fn extract_3frame_biophys_minimizers_nt(
             }
         } else {
             trip = 0;
+            win16 = 0;
             nt_run = 0;
             f_key = [0; 3];
             f_run = [0; 3];
@@ -874,6 +1108,17 @@ fn extract_3frame_biophys_minimizers_nt(
             }
         }
     }
+}
+
+#[allow(dead_code)]
+fn extract_3frame_biophys_minimizers_nt(
+    oriented_nt: &[u8],
+    lut64: &[u8; 64],
+    aa_k: usize,
+    aa_w: usize,
+    out: &mut Vec<(u64, u32)>,
+) {
+    extract_3frame_aa_minimizers_nt(oriented_nt, lut64, aa_k, aa_w, AaAlphabet::Biophys8, out);
 }
 
 // -----------------------------------------------------------------------------
@@ -1012,6 +1257,7 @@ pub struct SquintIndex {
     pub nt_table: CsrSeedTable,
     pub aa_table: CsrSeedTable,
     biophys_lut64: [u8; 64],
+    has_rev_aa_seeds: bool,
 }
 
 #[inline]
@@ -1163,37 +1409,37 @@ pub fn extract_targets_from_archive(
 }
 
 impl SquintIndex {
-    pub fn build(raw_targets: &[RawSeq], mut opts: IndexOptions) -> Self {
+    #[inline]
+    pub fn has_rev_aa_seeds(&self) -> bool {
+        self.has_rev_aa_seeds
+    }
+
+    pub fn build(raw_targets: &[RawSeq], opts: IndexOptions) -> Self {
+        let is_protein = opts.mode == SeqMode::Protein;
         let gc = if opts.mito_tga_trp {
             GeneticCode::mitochondrial_tga_trp()
         } else {
             GeneticCode::standard()
         };
-        let is_protein = opts.mode == SeqMode::Protein;
-        if is_protein {
-            opts.seed_mode = SeedMode::Aa6;
-        }
-        let eff_max_occ = if opts.max_occ > 0 {
-            opts.max_occ
-        } else {
-            ((raw_targets.len() as f64 * 0.005).ceil() as usize).max(50)
-        };
-        opts.max_occ = eff_max_occ;
-
         let mut targets = Vec::with_capacity(raw_targets.len());
-        for (idx, r) in raw_targets.iter().enumerate() {
+        for r in raw_targets {
             let seq_bytes = sanitize_target_bytes(&r.raw_bytes, is_protein);
             if seq_bytes.is_empty() {
                 continue;
             }
-            let has_terminal_stop = if !is_protein && seq_bytes.len() >= 3 && seq_bytes.len().is_multiple_of(3) {
-                let n = seq_bytes.len();
-                is_unambiguous_stop_triplet_bytes(seq_bytes[n - 3], seq_bytes[n - 2], seq_bytes[n - 1], &gc)
-            } else {
-                false
-            };
+            let has_terminal_stop =
+                if !is_protein && seq_bytes.len() >= 3 && seq_bytes.len().is_multiple_of(3) {
+                    let n = seq_bytes.len();
+                    is_unambiguous_stop_triplet_bytes(
+                        seq_bytes[n - 3],
+                        seq_bytes[n - 2],
+                        seq_bytes[n - 1],
+                        &gc,
+                    )
+                } else {
+                    false
+                };
             let t_idx = targets.len() as u32;
-            let _ = idx;
             targets.push(IndexedTarget {
                 target_idx: t_idx,
                 target_id: r.id.clone(),
@@ -1202,66 +1448,221 @@ impl SquintIndex {
                 has_terminal_stop,
             });
         }
+        Self::build_from_targets(targets, opts, &gc)
+    }
+
+    /// Build an index while consuming `raw_targets` in place so raw FASTA buffers are freed
+    /// incrementally instead of duplicating target sequence memory.
+    pub fn build_owned(raw_targets: Vec<RawSeq>, opts: IndexOptions) -> Self {
+        let is_protein = opts.mode == SeqMode::Protein;
+        let gc = if opts.mito_tga_trp {
+            GeneticCode::mitochondrial_tga_trp()
+        } else {
+            GeneticCode::standard()
+        };
+        let mut targets = Vec::with_capacity(raw_targets.len());
+        for r in raw_targets {
+            let seq_bytes = sanitize_target_bytes(&r.raw_bytes, is_protein);
+            drop(r.raw_bytes);
+            if seq_bytes.is_empty() {
+                continue;
+            }
+            let has_terminal_stop =
+                if !is_protein && seq_bytes.len() >= 3 && seq_bytes.len().is_multiple_of(3) {
+                    let n = seq_bytes.len();
+                    is_unambiguous_stop_triplet_bytes(
+                        seq_bytes[n - 3],
+                        seq_bytes[n - 2],
+                        seq_bytes[n - 1],
+                        &gc,
+                    )
+                } else {
+                    false
+                };
+            let t_idx = targets.len() as u32;
+            let logical_gene_id = split_logical_gene_id(&r.id);
+            targets.push(IndexedTarget {
+                target_idx: t_idx,
+                target_id: r.id,
+                logical_gene_id,
+                seq_bytes,
+                has_terminal_stop,
+            });
+        }
+        Self::build_from_targets(targets, opts, &gc)
+    }
+
+    fn build_from_targets(
+        targets: Vec<IndexedTarget>,
+        mut opts: IndexOptions,
+        gc: &GeneticCode,
+    ) -> Self {
+        let is_protein = opts.mode == SeqMode::Protein;
+        if is_protein {
+            opts.seed_mode = SeedMode::Aa6;
+        }
+        let eff_max_occ = if opts.unbounded_max_occ {
+            0
+        } else if opts.max_occ > 0 {
+            opts.max_occ
+        } else {
+            ((targets.len() as f64 * 0.005).ceil() as usize).max(50)
+        };
+        opts.max_occ = eff_max_occ;
+        if opts.unbounded_max_occ && opts.aa_k <= 6 && targets.len() >= 500 {
+            eprintln!(
+                "[squint index warning] --max-occ unlimited / --no-max-occ paired with --aa-k {} on {} targets disables high-frequency seed pruning and may cause O(N*M) seed/DP blowup.",
+                opts.aa_k,
+                targets.len()
+            );
+        }
 
         let build_nt = matches!(opts.seed_mode, SeedMode::Auto | SeedMode::Nt | SeedMode::Both)
             && !is_protein;
         let build_aa = matches!(opts.seed_mode, SeedMode::Auto | SeedMode::Aa6 | SeedMode::Both)
             && opts.mode != SeqMode::Dna;
 
-        let per_target_seeds: Vec<(Vec<(u64, u64)>, Vec<(u64, u64)>)> = targets
-            .par_iter()
-            .map(|t| {
-                let mut nt_post = Vec::new();
-                let mut aa_post = Vec::new();
-                if build_nt {
-                    let mut mins = Vec::new();
-                    extract_nt_minimizers(&t.seq_bytes, opts.k, opts.w, &mut mins);
-                    nt_post.reserve(mins.len());
-                    for (h, pos, parity) in mins {
-                        let packed =
-                            ((t.target_idx as u64) << 32) | ((pos as u64) << 1) | (parity as u64);
-                        nt_post.push((h, packed));
-                    }
-                }
-                if build_aa {
-                    let aa_vec: Vec<u8> = if is_protein {
-                        t.seq_bytes
-                            .iter()
-                            .map(|&b| {
-                                byte_to_aa_mask(b)
-                                    .filter(|m| m.count_ones() == 1)
-                                    .map(|m| m.trailing_zeros() as u8)
-                                    .unwrap_or(255)
-                            })
-                            .collect()
-                    } else {
-                        translate_frame_aa(&t.seq_bytes, 0, &gc)
-                    };
-                    let mut mins = Vec::new();
-                    extract_biophys_minimizers_from_aa(&aa_vec, opts.aa_k, opts.aa_w, &mut mins);
-                    aa_post.reserve(mins.len());
-                    for (h, aa_pos) in mins {
-                        let nt_or_aa_pos = if is_protein { aa_pos } else { 3 * aa_pos };
-                        let packed = ((t.target_idx as u64) << 32) | ((nt_or_aa_pos as u64) << 1);
-                        aa_post.push((h, packed));
-                    }
-                }
-                (nt_post, aa_post)
-            })
-            .collect();
+        const CHUNK_TARGETS: usize = 262_144;
 
-        let total_nt: usize = per_target_seeds.iter().map(|x| x.0.len()).sum();
-        let total_aa: usize = per_target_seeds.iter().map(|x| x.1.len()).sum();
-        let mut all_nt = Vec::with_capacity(total_nt);
-        let mut all_aa = Vec::with_capacity(total_aa);
-        for (np, ap) in per_target_seeds {
-            all_nt.extend(np);
-            all_aa.extend(ap);
-        }
+        let nt_table = if build_nt {
+            let mut all_nt = Vec::new();
+            for chunk in targets.chunks(CHUNK_TARGETS) {
+                let per_chunk: Vec<Vec<(u64, u64)>> = chunk
+                    .par_iter()
+                    .map(|t| {
+                        let mut nt_post = Vec::new();
+                        let mut mins = Vec::new();
+                        extract_nt_minimizers(&t.seq_bytes, opts.k, opts.w, &mut mins);
+                        nt_post.reserve(mins.len());
+                        for (h, pos, parity) in mins {
+                            let packed = ((t.target_idx as u64) << 32)
+                                | ((pos as u64) << 1)
+                                | (parity as u64);
+                            nt_post.push((h, packed));
+                        }
+                        nt_post
+                    })
+                    .collect();
+                let extra: usize = per_chunk.iter().map(Vec::len).sum();
+                all_nt.reserve(extra);
+                for v in per_chunk {
+                    all_nt.extend(v);
+                }
+            }
+            CsrSeedTable::from_raw_postings(all_nt, eff_max_occ)
+        } else {
+            CsrSeedTable::from_raw_postings(Vec::new(), eff_max_occ)
+        };
 
-        let nt_table = CsrSeedTable::from_raw_postings(all_nt, eff_max_occ);
-        let aa_table = CsrSeedTable::from_raw_postings(all_aa, eff_max_occ);
-        let biophys_lut64 = build_triplet64_to_biophys(&gc);
+        let biophys_lut64 = build_triplet64_to_aa_seed(gc, opts.aa_alphabet);
+        let mut has_rev_aa_seeds = false;
+
+        let aa_table = if build_aa {
+            let mut all_aa = Vec::new();
+            for chunk in targets.chunks(CHUNK_TARGETS) {
+                let per_chunk: Vec<(Vec<(u64, u64)>, bool)> = chunk
+                    .par_iter()
+                    .map(|t| {
+                        let mut aa_post = Vec::new();
+                        let mut local_rev = false;
+                        if is_protein {
+                            let aa_vec: Vec<u8> = t
+                                .seq_bytes
+                                .iter()
+                                .map(|&b| {
+                                    byte_to_aa_mask(b)
+                                        .filter(|m| m.count_ones() == 1)
+                                        .map(|m| m.trailing_zeros() as u8)
+                                        .unwrap_or(255)
+                                })
+                                .collect();
+                            let mut mins = Vec::new();
+                            extract_aa_minimizers_from_aa(
+                                &aa_vec,
+                                opts.aa_k,
+                                opts.aa_w,
+                                opts.aa_alphabet,
+                                &mut mins,
+                            );
+                            aa_post.reserve(mins.len());
+                            for (h, aa_pos) in mins {
+                                let packed = ((t.target_idx as u64) << 32) | ((aa_pos as u64) << 1);
+                                aa_post.push((h, packed));
+                            }
+                        } else {
+                            let is_genomic_target = !t.seq_bytes.len().is_multiple_of(3)
+                                || (t.seq_bytes.len() >= 300
+                                    && count_internal_stops_nt(&t.seq_bytes, gc, true).0 > 0);
+                            if is_genomic_target {
+                                let mut mins_plus = Vec::new();
+                                extract_3frame_aa_minimizers_nt(
+                                    &t.seq_bytes,
+                                    &biophys_lut64,
+                                    opts.aa_k,
+                                    opts.aa_w,
+                                    opts.aa_alphabet,
+                                    &mut mins_plus,
+                                );
+                                let rc_t = reverse_complement_nt(&t.seq_bytes);
+                                let mut mins_minus = Vec::new();
+                                extract_3frame_aa_minimizers_nt(
+                                    &rc_t,
+                                    &biophys_lut64,
+                                    opts.aa_k,
+                                    opts.aa_w,
+                                    opts.aa_alphabet,
+                                    &mut mins_minus,
+                                );
+                                aa_post.reserve(mins_plus.len() + mins_minus.len());
+                                for (h, nt_pos) in mins_plus {
+                                    let packed =
+                                        ((t.target_idx as u64) << 32) | ((nt_pos as u64) << 1);
+                                    aa_post.push((h, packed));
+                                }
+                                if !mins_minus.is_empty() {
+                                    local_rev = true;
+                                }
+                                for (h, rc_nt_pos) in mins_minus {
+                                    let packed = ((t.target_idx as u64) << 32)
+                                        | ((rc_nt_pos as u64) << 1)
+                                        | 1u64;
+                                    aa_post.push((h, packed));
+                                }
+                            } else {
+                                let aa_vec = translate_frame_aa(&t.seq_bytes, 0, gc);
+                                let mut mins = Vec::new();
+                                extract_aa_minimizers_from_aa(
+                                    &aa_vec,
+                                    opts.aa_k,
+                                    opts.aa_w,
+                                    opts.aa_alphabet,
+                                    &mut mins,
+                                );
+                                aa_post.reserve(mins.len());
+                                for (h, aa_pos) in mins {
+                                    let nt_pos = 3 * aa_pos;
+                                    let packed =
+                                        ((t.target_idx as u64) << 32) | ((nt_pos as u64) << 1);
+                                    aa_post.push((h, packed));
+                                }
+                            }
+                        }
+                        (aa_post, local_rev)
+                    })
+                    .collect();
+                let extra: usize = per_chunk.iter().map(|x| x.0.len()).sum();
+                all_aa.reserve(extra);
+                for (v, lr) in per_chunk {
+                    if lr {
+                        has_rev_aa_seeds = true;
+                    }
+                    all_aa.extend(v);
+                }
+            }
+            CsrSeedTable::from_raw_postings(all_aa, eff_max_occ)
+        } else {
+            CsrSeedTable::from_raw_postings(Vec::new(), eff_max_occ)
+        };
 
         Self {
             opts,
@@ -1269,62 +1670,75 @@ impl SquintIndex {
             nt_table,
             aa_table,
             biophys_lut64,
+            has_rev_aa_seeds,
         }
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(SQI_MAGIC);
+    fn write_sqi_to_writer<W: std::io::Write>(&self, w: &mut W) -> std::io::Result<()> {
+        w.write_all(SQI_MAGIC)?;
         let mode_byte: u8 = match self.opts.mode {
             SeqMode::Codon => 0,
             SeqMode::Protein => 1,
             SeqMode::Dna => 2,
             SeqMode::Hybrid => 3,
         };
-        buf.push(mode_byte);
-        buf.push(self.opts.seed_mode.to_u8());
-        buf.push(u8::from(self.opts.mito_tga_trp));
+        w.write_all(&[mode_byte])?;
+        let sm_byte = self.opts.seed_mode.to_u8()
+            | if self.opts.aa_alphabet == AaAlphabet::Murphy10 {
+                0x80
+            } else {
+                0
+            };
+        w.write_all(&[sm_byte])?;
+        w.write_all(&[u8::from(self.opts.mito_tga_trp)])?;
         let hdb_pol: u8 = match self.opts.hdb_target {
             HdbTargetPolicy::Auto => 0,
             HdbTargetPolicy::Ancestral => 1,
             HdbTargetPolicy::Representative => 2,
         };
-        buf.push(hdb_pol);
-        buf.extend_from_slice(&(self.opts.k as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.opts.w as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.opts.aa_k as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.opts.aa_w as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.opts.max_occ as u32).to_le_bytes());
-        buf.extend_from_slice(&(self.targets.len() as u32).to_le_bytes());
+        w.write_all(&[hdb_pol])?;
+        w.write_all(&(self.opts.k as u32).to_le_bytes())?;
+        w.write_all(&(self.opts.w as u32).to_le_bytes())?;
+        w.write_all(&(self.opts.aa_k as u32).to_le_bytes())?;
+        w.write_all(&(self.opts.aa_w as u32).to_le_bytes())?;
+        w.write_all(&(self.opts.max_occ as u32).to_le_bytes())?;
+        w.write_all(&(self.targets.len() as u32).to_le_bytes())?;
 
-        let write_str = |b: &mut Vec<u8>, s: &str| {
-            b.extend_from_slice(&(s.len() as u32).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
+        let write_str = |out: &mut W, s: &str| -> std::io::Result<()> {
+            out.write_all(&(s.len() as u32).to_le_bytes())?;
+            out.write_all(s.as_bytes())
         };
         for t in &self.targets {
-            write_str(&mut buf, &t.target_id);
-            write_str(&mut buf, &t.logical_gene_id);
-            buf.push(u8::from(t.has_terminal_stop));
-            buf.extend_from_slice(&(t.seq_bytes.len() as u32).to_le_bytes());
-            buf.extend_from_slice(&t.seq_bytes);
+            write_str(w, &t.target_id)?;
+            write_str(w, &t.logical_gene_id)?;
+            w.write_all(&[u8::from(t.has_terminal_stop)])?;
+            w.write_all(&(t.seq_bytes.len() as u32).to_le_bytes())?;
+            w.write_all(&t.seq_bytes)?;
         }
 
-        let write_csr = |b: &mut Vec<u8>, tbl: &CsrSeedTable| {
-            b.extend_from_slice(&(tbl.keys.len() as u64).to_le_bytes());
+        let write_csr = |out: &mut W, tbl: &CsrSeedTable| -> std::io::Result<()> {
+            out.write_all(&(tbl.keys.len() as u64).to_le_bytes())?;
             for &k in &tbl.keys {
-                b.extend_from_slice(&k.to_le_bytes());
+                out.write_all(&k.to_le_bytes())?;
             }
-            b.extend_from_slice(&(tbl.offsets.len() as u64).to_le_bytes());
+            out.write_all(&(tbl.offsets.len() as u64).to_le_bytes())?;
             for &o in &tbl.offsets {
-                b.extend_from_slice(&o.to_le_bytes());
+                out.write_all(&o.to_le_bytes())?;
             }
-            b.extend_from_slice(&(tbl.postings.len() as u64).to_le_bytes());
+            out.write_all(&(tbl.postings.len() as u64).to_le_bytes())?;
             for &p in &tbl.postings {
-                b.extend_from_slice(&p.to_le_bytes());
+                out.write_all(&p.to_le_bytes())?;
             }
+            Ok(())
         };
-        write_csr(&mut buf, &self.nt_table);
-        write_csr(&mut buf, &self.aa_table);
+        write_csr(w, &self.nt_table)?;
+        write_csr(w, &self.aa_table)?;
+        Ok(())
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = self.write_sqi_to_writer(&mut buf);
         buf
     }
 
@@ -1378,7 +1792,13 @@ impl SquintIndex {
             3 => SeqMode::Hybrid,
             other => return Err(format!("Unknown SeqMode byte {other} in .sqi")),
         };
-        let seed_mode = SeedMode::from_u8(read_u8(&mut pos)?)?;
+        let raw_sm = read_u8(&mut pos)?;
+        let aa_alphabet = if (raw_sm & 0x80) != 0 {
+            AaAlphabet::Murphy10
+        } else {
+            AaAlphabet::Biophys8
+        };
+        let seed_mode = SeedMode::from_u8(raw_sm)?;
         let mito_tga_trp = read_u8(&mut pos)? != 0;
         let hdb_target = match read_u8(&mut pos)? {
             0 => HdbTargetPolicy::Auto,
@@ -1450,12 +1870,13 @@ impl SquintIndex {
 
         let nt_table = read_csr(&mut pos)?;
         let aa_table = read_csr(&mut pos)?;
+        let has_rev_aa_seeds = aa_table.postings.iter().any(|&p| (p & 1) != 0);
         let gc = if mito_tga_trp {
             GeneticCode::mitochondrial_tga_trp()
         } else {
             GeneticCode::standard()
         };
-        let biophys_lut64 = build_triplet64_to_biophys(&gc);
+        let biophys_lut64 = build_triplet64_to_aa_seed(&gc, aa_alphabet);
 
         Ok(Self {
             opts: IndexOptions {
@@ -1466,6 +1887,8 @@ impl SquintIndex {
                 aa_k,
                 aa_w,
                 max_occ,
+                unbounded_max_occ: max_occ == 0,
+                aa_alphabet,
                 hdb_target,
                 mito_tga_trp,
             },
@@ -1473,15 +1896,15 @@ impl SquintIndex {
             nt_table,
             aa_table,
             biophys_lut64,
+            has_rev_aa_seeds,
         })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_to_file(&self, path: &Path) -> Result<(), String> {
-        let bytes = self.to_bytes();
         let f = File::create(path).map_err(|e| format!("Failed creating '{}': {e}", path.display()))?;
         let mut w = BufWriter::with_capacity(1 << 20, f);
-        w.write_all(&bytes)
+        self.write_sqi_to_writer(&mut w)
             .map_err(|e| format!("Failed writing '{}': {e}", path.display()))?;
         w.flush()
             .map_err(|e| format!("Failed flushing '{}': {e}", path.display()))
@@ -1509,6 +1932,119 @@ pub fn is_sqi_file(path: &Path) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamCompression {
+    Plain,
+    Gzip,
+    Zstd,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn detect_file_compression(path: &Path) -> StreamCompression {
+    if let Ok(mut f) = File::open(path) {
+        let mut hdr = [0u8; 4];
+        if let Ok(n) = f.read(&mut hdr) {
+            if n >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b {
+                return StreamCompression::Gzip;
+            }
+            if n >= 4 && hdr[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+                return StreamCompression::Zstd;
+            }
+        }
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "gz" | "bgz" => StreamCompression::Gzip,
+        "zst" | "zstd" => StreamCompression::Zstd,
+        _ => StreamCompression::Plain,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_path_buf_reader(path: &Path) -> Result<(Box<dyn BufRead>, Option<std::process::Child>), String> {
+    let comp = detect_file_compression(path);
+    match comp {
+        StreamCompression::Gzip => {
+            let mut child = std::process::Command::new("gzip")
+                .arg("-dfc")
+                .arg(path)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed spawning 'gzip -dfc {}': {e}", path.display()))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("Failed capturing stdout of gzip for '{}'", path.display()))?;
+            Ok((Box::new(BufReader::with_capacity(1 << 20, stdout)), Some(child)))
+        }
+        StreamCompression::Zstd => {
+            let mut child = std::process::Command::new("zstd")
+                .args(["-dfc", "-q"])
+                .arg(path)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Failed spawning 'zstd -dfc -q {}': {e}", path.display()))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("Failed capturing stdout of zstd for '{}'", path.display()))?;
+            Ok((Box::new(BufReader::with_capacity(1 << 20, stdout)), Some(child)))
+        }
+        StreamCompression::Plain => {
+            let f = File::open(path).map_err(|e| format!("Failed opening '{}': {e}", path.display()))?;
+            Ok((Box::new(BufReader::with_capacity(1 << 20, f)), None))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_fasta_text_auto(path: &Path) -> Result<String, String> {
+    match detect_file_compression(path) {
+        StreamCompression::Plain => {
+            fs::read_to_string(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))
+        }
+        StreamCompression::Gzip => {
+            let out = std::process::Command::new("gzip")
+                .arg("-dfc")
+                .arg(path)
+                .output()
+                .map_err(|e| format!("Failed running 'gzip -dfc {}': {e}", path.display()))?;
+            if !out.status.success() {
+                let err_msg = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "gzip decompression failed for '{}': {}",
+                    path.display(),
+                    err_msg.trim()
+                ));
+            }
+            String::from_utf8(out.stdout)
+                .map_err(|e| format!("Invalid UTF-8 after gzip decompression of '{}': {e}", path.display()))
+        }
+        StreamCompression::Zstd => {
+            let out = std::process::Command::new("zstd")
+                .args(["-dfc", "-q"])
+                .arg(path)
+                .output()
+                .map_err(|e| format!("Failed running 'zstd -dfc -q {}': {e}", path.display()))?;
+            if !out.status.success() {
+                let err_msg = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "zstd decompression failed for '{}': {}",
+                    path.display(),
+                    err_msg.trim()
+                ));
+            }
+            String::from_utf8(out.stdout)
+                .map_err(|e| format!("Invalid UTF-8 after zstd decompression of '{}': {e}", path.display()))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_targets_from_path(
     path: &Path,
     hdb_policy: HdbTargetPolicy,
@@ -1527,21 +2063,116 @@ pub fn load_targets_from_path(
         return Ok(extract_targets_from_archive(gene_id, &arch, hdb_policy, None));
     }
 
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
-    let trimmed = content.trim_start();
-    if trimmed.starts_with('>') || trimmed.starts_with("#NEXUS") || trimmed.starts_with("#nexus") {
-        let (seqs, _) = parse_sequences_str(&content);
+    let (mut reader, mut child_opt) = open_path_buf_reader(path)?;
+    let mut line_buf = String::with_capacity(4096);
+    let mut first_nonempty: Option<String> = None;
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_line(&mut line_buf)
+            .map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line_buf.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with(';') {
+            first_nonempty = Some(line_buf.clone());
+            break;
+        }
+    }
+    let Some(first_ln) = first_nonempty else {
+        if let Some(ref mut c) = child_opt {
+            let _ = c.wait();
+        }
+        return Err(format!("No sequences found in '{}'", path.display()));
+    };
+
+    let first_trimmed = first_ln.trim_start();
+    if first_trimmed.starts_with('>') {
+        // Stream FASTA records directly without duplicating a full-file `String` or `aligned_seqs`.
+        let mut seqs = Vec::new();
+        let mut cur_id = first_trimmed[1..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("seq")
+            .to_string();
+        let mut cur_bytes: Vec<u8> = Vec::new();
+        loop {
+            line_buf.clear();
+            let n = reader
+                .read_line(&mut line_buf)
+                .map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            let ln = line_buf.trim();
+            if ln.is_empty() || ln.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = ln.strip_prefix('>') {
+                seqs.push(RawSeq {
+                    id: std::mem::replace(
+                        &mut cur_id,
+                        rest.split_whitespace().next().unwrap_or("seq").to_string(),
+                    ),
+                    raw_bytes: std::mem::take(&mut cur_bytes),
+                });
+            } else {
+                for &b in ln.as_bytes() {
+                    if !b.is_ascii_whitespace() && b != b'-' && b != b'.' {
+                        cur_bytes.push(b);
+                    }
+                }
+            }
+        }
+        seqs.push(RawSeq {
+            id: cur_id,
+            raw_bytes: cur_bytes,
+        });
+        if let Some(ref mut c) = child_opt {
+            let _ = c.wait();
+        }
         if seqs.is_empty() {
             return Err(format!("No sequences found in '{}'", path.display()));
         }
         return Ok(seqs);
     }
 
+    let mut rest_text = first_ln;
+    reader
+        .read_to_string(&mut rest_text)
+        .map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+    if let Some(ref mut c) = child_opt {
+        let _ = c.wait();
+    }
+
+    let trimmed = rest_text.trim_start();
+    if trimmed.starts_with("#NEXUS") || trimmed.starts_with("#nexus") {
+        let (seqs, _) = parse_sequences_str(&rest_text);
+        if seqs.is_empty() {
+            return Err(format!("No sequences found in '{}'", path.display()));
+        }
+        return Ok(seqs);
+    }
+
+    // Check PHYLIP header (`NTAX NCHAR`)
+    {
+        let (seqs, _) = parse_sequences_str(&rest_text);
+        if !seqs.is_empty()
+            && !trimmed.starts_with('#')
+            && trimmed
+                .lines()
+                .next()
+                .is_some_and(|l| l.split_whitespace().count() == 2 && l.split_whitespace().all(|t| t.parse::<usize>().is_ok()))
+        {
+            return Ok(seqs);
+        }
+    }
+
     // Otherwise parse as an HDB/HNEX manifest (one path per line or `<gene_id>\t<path>[\t<preferred_taxon>]`)
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut out = Vec::new();
-    for (ln_no, raw_ln) in content.lines().enumerate() {
+    for (ln_no, raw_ln) in rest_text.lines().enumerate() {
         let ln = raw_ln.trim();
         if ln.is_empty() || ln.starts_with('#') {
             continue;
@@ -1618,11 +2249,54 @@ pub fn parse_logan_header(header_no_gt: &str) -> (String, Option<f64>) {
     (id.to_string(), ka)
 }
 
+#[inline]
+pub fn is_nucleotide_query_bytes(raw: &[u8]) -> bool {
+    let mut total = 0usize;
+    let mut acgtun = 0usize;
+    for &b in raw {
+        if b.is_ascii_whitespace() || b == b'-' || b == b'.' {
+            continue;
+        }
+        total += 1;
+        let u = b.to_ascii_uppercase();
+        if matches!(u, b'A' | b'C' | b'G' | b'T' | b'U' | b'N') {
+            acgtun += 1;
+        }
+    }
+    total >= 45 && acgtun * 100 >= total * 88
+}
+
+#[inline]
+pub fn is_protein_query_bytes(raw: &[u8]) -> bool {
+    let mut alpha_total = 0usize;
+    let mut prot_only = 0usize;
+    for &b in raw {
+        let u = b.to_ascii_uppercase();
+        if u.is_ascii_alphabetic() {
+            alpha_total += 1;
+            if matches!(u, b'E' | b'F' | b'I' | b'L' | b'P' | b'Q') {
+                prot_only += 1;
+            }
+        }
+    }
+    alpha_total >= 15 && prot_only * 100 > alpha_total * 15
+}
+
 pub fn parse_queries_from_fasta_str(
     fasta: &str,
     min_ka: f64,
     min_len: usize,
     is_protein: bool,
+) -> Vec<QueryRecord> {
+    parse_queries_from_fasta_str_opts(fasta, min_ka, min_len, is_protein, false)
+}
+
+pub fn parse_queries_from_fasta_str_opts(
+    fasta: &str,
+    min_ka: f64,
+    min_len: usize,
+    is_protein: bool,
+    allow_missing_ka: bool,
 ) -> Vec<QueryRecord> {
     let mut out = Vec::new();
     let mut cur_id = String::new();
@@ -1657,7 +2331,10 @@ pub fn parse_queries_from_fasta_str(
             flush(&mut cur_id, &mut cur_ka, cur_keep, &mut cur_seq, &mut out);
             let (id, ka) = parse_logan_header(hdr);
             cur_keep = if min_ka > 0.0 {
-                ka.is_some_and(|v| v >= min_ka)
+                match ka {
+                    Some(v) => v >= min_ka,
+                    None => allow_missing_ka,
+                }
             } else {
                 true
             };
@@ -1672,7 +2349,7 @@ pub fn parse_queries_from_fasta_str(
                 }
                 let u = b.to_ascii_uppercase();
                 if is_protein {
-                    if byte_to_aa_mask(u).is_some() {
+                    if byte_to_aa_mask(u).is_some() || u == b'*' {
                         cur_seq.push(u);
                     }
                 } else {
@@ -1697,6 +2374,10 @@ pub struct StreamingFastaBatchReader<R: BufRead> {
     min_ka: f64,
     min_len: usize,
     is_protein: bool,
+    allow_missing_ka: bool,
+    check_prot_mismatch: bool,
+    seen_headers: usize,
+    seen_with_ka: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1710,7 +2391,29 @@ impl<R: BufRead> StreamingFastaBatchReader<R> {
             min_ka,
             min_len,
             is_protein,
+            allow_missing_ka: false,
+            check_prot_mismatch: false,
+            seen_headers: 0,
+            seen_with_ka: 0,
         }
+    }
+
+    pub fn with_allow_missing_ka(mut self, allow: bool) -> Self {
+        self.allow_missing_ka = allow;
+        self
+    }
+
+    pub fn with_prot_mismatch_guard(mut self, guard: bool) -> Self {
+        self.check_prot_mismatch = guard;
+        self
+    }
+
+    pub fn seen_headers(&self) -> usize {
+        self.seen_headers
+    }
+
+    pub fn seen_with_ka(&self) -> usize {
+        self.seen_with_ka
     }
 
     pub fn next_batch(&mut self, batch_size: usize) -> Result<Vec<QueryRecord>, String> {
@@ -1723,12 +2426,27 @@ impl<R: BufRead> StreamingFastaBatchReader<R> {
         let mut cur_ka: Option<f64> = None;
         let mut cur_keep = false;
         let mut cur_seq: Vec<u8> = Vec::new();
+        let mut cur_alpha_total = 0usize;
+        let mut cur_prot_only = 0usize;
         let mut in_record = false;
+
+        let check_mismatch = |id: &str, alpha_tot: usize, prot_only: usize| -> Result<(), String> {
+            if alpha_tot >= 15 && prot_only * 100 > alpha_tot * 15 {
+                let pct = 100.0 * (prot_only as f64) / (alpha_tot as f64);
+                return Err(format!(
+                    "Alphabet mismatch: query '{id}' contains {pct:.1}% protein-only residues (E/F/I/L/P/Q) against a nucleotide target index; re-index targets with '--mode protein' or provide nucleotide queries."
+                ));
+            }
+            Ok(())
+        };
 
         if let Some(hdr) = self.pending_header.take() {
             let (id, ka) = parse_logan_header(&hdr);
             cur_keep = if self.min_ka > 0.0 {
-                ka.is_some_and(|v| v >= self.min_ka)
+                match ka {
+                    Some(v) => v >= self.min_ka,
+                    None => self.allow_missing_ka,
+                }
             } else {
                 true
             };
@@ -1747,13 +2465,17 @@ impl<R: BufRead> StreamingFastaBatchReader<R> {
                 .map_err(|e| format!("FASTA stream read error: {e}"))?;
             if n == 0 {
                 self.eof = true;
-                if in_record && cur_keep && !cur_id.is_empty() && cur_seq.len() >= self.min_len.max(1)
-                {
-                    batch.push(QueryRecord {
-                        id: cur_id,
-                        ka: cur_ka,
-                        raw_bytes: cur_seq,
-                    });
+                if in_record {
+                    if self.check_prot_mismatch && !self.is_protein {
+                        check_mismatch(&cur_id, cur_alpha_total, cur_prot_only)?;
+                    }
+                    if cur_keep && !cur_id.is_empty() && cur_seq.len() >= self.min_len.max(1) {
+                        batch.push(QueryRecord {
+                            id: cur_id,
+                            ka: cur_ka,
+                            raw_bytes: cur_seq,
+                        });
+                    }
                 }
                 break;
             }
@@ -1763,6 +2485,9 @@ impl<R: BufRead> StreamingFastaBatchReader<R> {
             }
             if let Some(hdr) = ln.strip_prefix('>') {
                 if in_record {
+                    if self.check_prot_mismatch && !self.is_protein {
+                        check_mismatch(&cur_id, cur_alpha_total, cur_prot_only)?;
+                    }
                     if cur_keep && !cur_id.is_empty() && cur_seq.len() >= self.min_len.max(1) {
                         batch.push(QueryRecord {
                             id: std::mem::take(&mut cur_id),
@@ -1774,13 +2499,27 @@ impl<R: BufRead> StreamingFastaBatchReader<R> {
                         cur_seq.clear();
                     }
                     if batch.len() >= cap {
+                        self.seen_headers += 1;
+                        let (_, next_ka) = parse_logan_header(hdr);
+                        if next_ka.is_some() {
+                            self.seen_with_ka += 1;
+                        }
                         self.pending_header = Some(hdr.to_string());
                         break;
                     }
                 }
+                self.seen_headers += 1;
                 let (id, ka) = parse_logan_header(hdr);
+                if ka.is_some() {
+                    self.seen_with_ka += 1;
+                }
+                cur_alpha_total = 0;
+                cur_prot_only = 0;
                 cur_keep = if self.min_ka > 0.0 {
-                    ka.is_some_and(|v| v >= self.min_ka)
+                    match ka {
+                        Some(v) => v >= self.min_ka,
+                        None => self.allow_missing_ka,
+                    }
                 } else {
                     true
                 };
@@ -1788,23 +2527,37 @@ impl<R: BufRead> StreamingFastaBatchReader<R> {
                     cur_id = id;
                     cur_ka = ka;
                 } else {
+                    cur_id = id;
                     cur_ka = None;
                 }
                 in_record = true;
-            } else if in_record && cur_keep {
-                for &b in ln.as_bytes() {
-                    if b.is_ascii_whitespace() || b == b'-' || b == b'.' {
-                        continue;
-                    }
-                    let u = b.to_ascii_uppercase();
-                    if self.is_protein {
-                        if byte_to_aa_mask(u).is_some() {
-                            cur_seq.push(u);
+            } else if in_record {
+                if self.check_prot_mismatch && !self.is_protein {
+                    for &b in ln.as_bytes() {
+                        let u = b.to_ascii_uppercase();
+                        if u.is_ascii_alphabetic() {
+                            cur_alpha_total += 1;
+                            if matches!(u, b'E' | b'F' | b'I' | b'L' | b'P' | b'Q') {
+                                cur_prot_only += 1;
+                            }
                         }
-                    } else {
-                        let nu = if u == b'U' { b'T' } else { u };
-                        if byte_to_nt_mask(nu).is_some() {
-                            cur_seq.push(nu);
+                    }
+                }
+                if cur_keep {
+                    for &b in ln.as_bytes() {
+                        if b.is_ascii_whitespace() || b == b'-' || b == b'.' {
+                            continue;
+                        }
+                        let u = b.to_ascii_uppercase();
+                        if self.is_protein {
+                            if byte_to_aa_mask(u).is_some() || u == b'*' {
+                                cur_seq.push(u);
+                            }
+                        } else {
+                            let nu = if u == b'U' { b'T' } else { u };
+                            if byte_to_nt_mask(nu).is_some() {
+                                cur_seq.push(nu);
+                            }
                         }
                     }
                 }
@@ -1987,21 +2740,23 @@ fn find_stage1_candidates(
     query_bytes: &[u8],
     rc_opt: &mut Option<Vec<u8>>,
     eff_mode: SeqMode,
+    query_is_nt_on_prot: bool,
     seed_mode: SeedMode,
     strand_mode: StrandMode,
     need_distinct_genes: usize,
 ) -> Vec<CandidateChain> {
     let q_len = query_bytes.len();
-    let is_protein = eff_mode == SeqMode::Protein;
-    let is_coding = matches!(eff_mode, SeqMode::Hybrid | SeqMode::Codon);
+    let is_protein_targets = index.opts.mode == SeqMode::Protein;
+    let is_prot_x_prot = is_protein_targets && !query_is_nt_on_prot;
+    let is_coding = query_is_nt_on_prot || matches!(eff_mode, SeqMode::Hybrid | SeqMode::Codon);
     let allow_plus = matches!(strand_mode, StrandMode::Both | StrandMode::Plus);
-    let allow_minus = !is_protein && matches!(strand_mode, StrandMode::Both | StrandMode::Minus);
+    let allow_minus = !is_prot_x_prot && matches!(strand_mode, StrandMode::Both | StrandMode::Minus);
 
-    let use_nt = !is_protein
+    let use_nt = !is_protein_targets
         && !index.nt_table.keys.is_empty()
         && matches!(seed_mode, SeedMode::Auto | SeedMode::Nt | SeedMode::Both);
     let use_aa = !index.aa_table.keys.is_empty()
-        && eff_mode != SeqMode::Dna
+        && (is_protein_targets || eff_mode != SeqMode::Dna)
         && matches!(seed_mode, SeedMode::Auto | SeedMode::Aa6 | SeedMode::Both);
 
     let mut chains_by_ts: HashMap<(u32, char), CandidateChain> = HashMap::new();
@@ -2120,7 +2875,8 @@ fn find_stage1_candidates(
         if run_aa_now {
             flat_hits.clear();
             let span: u16;
-            if is_protein {
+            let aa_alpha = index.opts.aa_alphabet;
+            if is_prot_x_prot {
                 let aa_vec: Vec<u8> = query_bytes
                     .iter()
                     .map(|&b| {
@@ -2131,10 +2887,11 @@ fn find_stage1_candidates(
                     })
                     .collect();
                 q_mins_aa.clear();
-                extract_biophys_minimizers_from_aa(
+                extract_aa_minimizers_from_aa(
                     &aa_vec,
                     index.opts.aa_k,
                     index.opts.aa_w,
+                    aa_alpha,
                     q_mins_aa,
                 );
                 span = index.opts.aa_k as u16;
@@ -2146,48 +2903,109 @@ fn find_stage1_candidates(
                     }
                 }
             } else {
-                span = (3 * index.opts.aa_k) as u16;
-                if allow_plus {
+                let span_nt = 3 * index.opts.aa_k;
+                span = span_nt as u16;
+                let has_rev = index.has_rev_aa_seeds;
+                let run_plus_scan = allow_plus || (allow_minus && has_rev);
+                let run_minus_scan = allow_minus || (allow_plus && has_rev);
+
+                if run_plus_scan {
                     q_mins_aa.clear();
-                    extract_3frame_biophys_minimizers_nt(
+                    extract_3frame_aa_minimizers_nt(
                         query_bytes,
                         &index.biophys_lut64,
                         index.opts.aa_k,
                         index.opts.aa_w,
+                        aa_alpha,
                         q_mins_aa,
                     );
                     for &(h, q_nt_pos) in q_mins_aa.iter() {
-                        let qf = (q_nt_pos % 3) as u64;
                         for &packed in index.aa_table.lookup(h) {
                             let t_idx = (packed >> 32) as u32;
-                            let t_nt_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
-                            flat_hits.push((((t_idx as u64) << 3) | qf, t_nt_pos, q_nt_pos));
+                            let t_raw_pos = ((packed >> 1) & 0x7fff_ffff) as usize;
+                            let t_par = (packed & 1) as u8;
+                            let t_nt_base = if is_protein_targets {
+                                t_raw_pos.saturating_mul(3)
+                            } else {
+                                t_raw_pos
+                            };
+                            if t_par == 0 {
+                                if allow_plus {
+                                    let qf = (q_nt_pos % 3) as u64;
+                                    flat_hits.push((
+                                        ((t_idx as u64) << 3) | qf,
+                                        t_nt_base as u32,
+                                        q_nt_pos,
+                                    ));
+                                }
+                            } else if allow_minus {
+                                let t_len = index.targets[t_idx as usize].seq_bytes.len();
+                                let q_pos_u = q_nt_pos as usize;
+                                if t_nt_base + span_nt <= t_len && q_pos_u + span_nt <= q_len {
+                                    let t_fwd = (t_len - t_nt_base - span_nt) as u32;
+                                    let q_rc = (q_len - q_pos_u - span_nt) as u32;
+                                    let qf = (q_rc % 3) as u64;
+                                    flat_hits.push((
+                                        ((t_idx as u64) << 3) | 4 | qf,
+                                        t_fwd,
+                                        q_rc,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
-                if allow_minus {
+                if run_minus_scan {
                     let rc = rc_opt.get_or_insert_with(|| reverse_complement_nt(query_bytes));
                     q_mins_aa.clear();
-                    extract_3frame_biophys_minimizers_nt(
+                    extract_3frame_aa_minimizers_nt(
                         rc,
                         &index.biophys_lut64,
                         index.opts.aa_k,
                         index.opts.aa_w,
+                        aa_alpha,
                         q_mins_aa,
                     );
-                    for &(h, q_nt_pos) in q_mins_aa.iter() {
-                        let qf = (q_nt_pos % 3) as u64;
+                    for &(h, q_rc_pos) in q_mins_aa.iter() {
                         for &packed in index.aa_table.lookup(h) {
                             let t_idx = (packed >> 32) as u32;
-                            let t_nt_pos = ((packed >> 1) & 0x7fff_ffff) as u32;
-                            flat_hits.push((((t_idx as u64) << 3) | 4 | qf, t_nt_pos, q_nt_pos));
+                            let t_raw_pos = ((packed >> 1) & 0x7fff_ffff) as usize;
+                            let t_par = (packed & 1) as u8;
+                            let t_nt_base = if is_protein_targets {
+                                t_raw_pos.saturating_mul(3)
+                            } else {
+                                t_raw_pos
+                            };
+                            if t_par == 0 {
+                                if allow_minus {
+                                    let qf = (q_rc_pos % 3) as u64;
+                                    flat_hits.push((
+                                        ((t_idx as u64) << 3) | 4 | qf,
+                                        t_nt_base as u32,
+                                        q_rc_pos,
+                                    ));
+                                }
+                            } else if allow_plus {
+                                let t_len = index.targets[t_idx as usize].seq_bytes.len();
+                                let q_rc_u = q_rc_pos as usize;
+                                if t_nt_base + span_nt <= t_len && q_rc_u + span_nt <= q_len {
+                                    let t_fwd = (t_len - t_nt_base - span_nt) as u32;
+                                    let q_fwd = (q_len - q_rc_u - span_nt) as u32;
+                                    let qf = (q_fwd % 3) as u64;
+                                    flat_hits.push((
+                                        ((t_idx as u64) << 3) | qf,
+                                        t_fwd,
+                                        q_fwd,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
             }
 
             flat_hits.sort_unstable_by_key(|&(ts, tp, qp)| (ts, tp, qp));
-            let (max_gap, max_drift) = if is_protein {
+            let (max_gap, max_drift) = if is_prot_x_prot {
                 (500, 300)
             } else {
                 (1500, 540)
@@ -2201,15 +3019,20 @@ fn find_stage1_candidates(
                 }
                 let t_idx = (ts >> 3) as u32;
                 let strand = if (ts & 4) == 0 { '+' } else { '-' };
-                let t_len = index.targets[t_idx as usize].seq_bytes.len();
-                let min_hits = if !is_protein && t_len >= 150 && q_len >= 150 {
+                let raw_t_len = index.targets[t_idx as usize].seq_bytes.len();
+                let t_len = if query_is_nt_on_prot {
+                    raw_t_len.saturating_mul(3)
+                } else {
+                    raw_t_len
+                };
+                let min_hits = if !is_prot_x_prot && t_len >= 150 && q_len >= 150 {
                     3
                 } else if t_len >= 120 {
                     2
                 } else {
                     1
                 };
-                let min_aa_score = if is_protein {
+                let min_aa_score = if is_prot_x_prot {
                     (index.opts.aa_k as f64) * 1.6
                 } else if t_len >= 150 && q_len >= 150 {
                     (3 * index.opts.aa_k) as f64 * 2.15
@@ -2376,6 +3199,10 @@ struct EvaluatedCandidate {
     t_win_start: usize,
     t_win_end: usize,
     frame_in_win: usize,
+    t_frame_off: usize,
+    genomic_target_vs_sense_cds: bool,
+    query_is_nt_on_prot: bool,
+    oriented_t_slice: Option<Vec<u8>>,
     px: Arc<PreparedSeq>,
     hybrid_cache: Option<Arc<HybridTargetCache>>,
     py: PreparedSeq,
@@ -2719,6 +3546,318 @@ fn extract_coding_orf_from_winner(
         q_fwd,
         [ts, te],
         detected_fs,
+    )
+}
+
+fn extract_protein_nt_orf_from_winner(
+    win_bytes: &[u8],
+    win_start_oriented: usize,
+    full_q_len: usize,
+    strand: char,
+    frame_in_win: usize,
+    t_win_start_aa: usize,
+    res: &PairHomologyResult,
+    gc: &GeneticCode,
+) -> (OrfExtractionInfo, [usize; 2], [usize; 2], Vec<FrameshiftEvent>) {
+    let mut min_x = usize::MAX;
+    let mut max_x = 0usize;
+    let mut min_y = usize::MAX;
+    let mut max_y = 0usize;
+    for e in &res.fine_edges {
+        if e.posterior >= 0.50 {
+            let q_nt = frame_in_win + 3 * e.idx_y;
+            if q_nt + 3 <= win_bytes.len()
+                && is_unambiguous_stop_triplet_bytes(
+                    win_bytes[q_nt],
+                    win_bytes[q_nt + 1],
+                    win_bytes[q_nt + 2],
+                    gc,
+                )
+            {
+                continue;
+            }
+            min_x = min_x.min(e.idx_x);
+            max_x = max_x.max(e.idx_x + 1);
+            min_y = min_y.min(e.idx_y);
+            max_y = max_y.max(e.idx_y + 1);
+        }
+    }
+    if min_y >= max_y || min_x >= max_x {
+        return (
+            OrfExtractionInfo {
+                start_nt: 0,
+                end_nt: 0,
+                len_nt: 0,
+                internal_stops: 0,
+                seq_nt: String::new(),
+            },
+            [0, 0],
+            [0, 0],
+            Vec::new(),
+        );
+    }
+    let mut loc_qs = (frame_in_win + 3 * min_y).min(win_bytes.len());
+    let mut loc_qe = (frame_in_win + 3 * max_y).min(win_bytes.len());
+    if loc_qe < loc_qs {
+        std::mem::swap(&mut loc_qs, &mut loc_qe);
+    }
+    loc_qe -= (loc_qe - loc_qs) % 3;
+    let orf_nt: Vec<u8> = win_bytes[loc_qs..loc_qe]
+        .iter()
+        .map(|&b| {
+            let u = b.to_ascii_uppercase();
+            if u == b'U' { b'T' } else { u }
+        })
+        .collect();
+    let (internal_stops, _) = count_internal_stops_nt(&orf_nt, gc, true);
+    let gs = (win_start_oriented + loc_qs).min(full_q_len);
+    let ge = (win_start_oriented + loc_qe).min(full_q_len);
+    let q_fwd = if strand == '+' {
+        [gs, ge]
+    } else {
+        [full_q_len.saturating_sub(ge), full_q_len.saturating_sub(gs)]
+    };
+    let t_span_aa = [t_win_start_aa + min_x, t_win_start_aa + max_x];
+    (
+        OrfExtractionInfo {
+            start_nt: q_fwd[0],
+            end_nt: q_fwd[1],
+            len_nt: orf_nt.len(),
+            internal_stops,
+            seq_nt: String::from_utf8_lossy(&orf_nt).into_owned(),
+        },
+        q_fwd,
+        t_span_aa,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_genomic_target_orf_from_winner(
+    win_slice_q: &[u8],
+    q_win_start: usize,
+    oriented_t: &[u8],
+    t_win_start: usize,
+    t_win_end: usize,
+    strand: char,
+    t_frame_off: usize,
+    eval_mode: SeqMode,
+    res: &PairHomologyResult,
+    gc: &GeneticCode,
+) -> (OrfExtractionInfo, [usize; 2], [usize; 2], Vec<FrameshiftEvent>) {
+    let map_t_span = |ot_s: usize, ot_e: usize| -> [usize; 2] {
+        if strand == '+' {
+            [t_win_start + ot_s, (t_win_start + ot_e).min(t_win_end)]
+        } else {
+            [
+                t_win_end.saturating_sub(ot_e),
+                t_win_end.saturating_sub(ot_s),
+            ]
+        }
+    };
+
+    if eval_mode == SeqMode::Codon {
+        let mut min_cx = usize::MAX;
+        let mut max_cx = 0usize;
+        let mut min_cy = usize::MAX;
+        let mut max_cy = 0usize;
+        for e in &res.fine_edges {
+            if e.posterior >= 0.50 {
+                let ot_nt = t_frame_off + 3 * e.idx_y;
+                if ot_nt + 3 <= oriented_t.len()
+                    && is_unambiguous_stop_triplet_bytes(
+                        oriented_t[ot_nt],
+                        oriented_t[ot_nt + 1],
+                        oriented_t[ot_nt + 2],
+                        gc,
+                    )
+                {
+                    continue;
+                }
+                min_cx = min_cx.min(e.idx_x);
+                max_cx = max_cx.max(e.idx_x + 1);
+                min_cy = min_cy.min(e.idx_y);
+                max_cy = max_cy.max(e.idx_y + 1);
+            }
+        }
+        if min_cx >= max_cx || min_cy >= max_cy {
+            return (
+                OrfExtractionInfo {
+                    start_nt: 0,
+                    end_nt: 0,
+                    len_nt: 0,
+                    internal_stops: 0,
+                    seq_nt: String::new(),
+                },
+                [0, 0],
+                [0, 0],
+                res.frameshifts.clone(),
+            );
+        }
+        let loc_qs = (3 * min_cx).min(win_slice_q.len());
+        let mut loc_qe = (3 * max_cx).min(win_slice_q.len());
+        let mut ot_s = (t_frame_off + 3 * min_cy).min(oriented_t.len());
+        let mut ot_e = (t_frame_off + 3 * max_cy).min(oriented_t.len());
+        if loc_qe + 3 <= win_slice_q.len()
+            && ot_e + 3 <= oriented_t.len()
+            && is_unambiguous_stop_triplet_bytes(
+                win_slice_q[loc_qe],
+                win_slice_q[loc_qe + 1],
+                win_slice_q[loc_qe + 2],
+                gc,
+            )
+            && is_unambiguous_stop_triplet_bytes(
+                oriented_t[ot_e],
+                oriented_t[ot_e + 1],
+                oriented_t[ot_e + 2],
+                gc,
+            )
+        {
+            loc_qe += 3;
+            ot_e += 3;
+        }
+        if ot_e < ot_s {
+            std::mem::swap(&mut ot_s, &mut ot_e);
+        }
+        ot_e -= (ot_e - ot_s) % 3;
+        let orf_slice = &oriented_t[ot_s..ot_e];
+        let (internal_stops, _) = count_internal_stops_nt(orf_slice, gc, true);
+        let q_fwd = [q_win_start + loc_qs, q_win_start + loc_qe];
+        let t_fwd = map_t_span(ot_s, ot_e);
+        return (
+            OrfExtractionInfo {
+                start_nt: q_fwd[0],
+                end_nt: q_fwd[1],
+                len_nt: orf_slice.len(),
+                internal_stops,
+                seq_nt: String::from_utf8_lossy(orf_slice).into_owned(),
+            },
+            q_fwd,
+            t_fwd,
+            res.frameshifts.clone(),
+        );
+    }
+
+    // Hybrid mode: px = query_cds (win_slice_q), py = oriented_t (genomic, may contain GT..AG introns)
+    let q_len = win_slice_q.len();
+    let n_q_cod = q_len / 3;
+    let mut edges_by_x: Vec<Vec<(usize, f64, f64)>> = vec![Vec::new(); q_len];
+    for e in &res.fine_edges {
+        if e.idx_x < q_len {
+            edges_by_x[e.idx_x].push((e.idx_y, e.cod_posterior, e.posterior));
+        }
+    }
+    let lookup_xy = |by_x: &[Vec<(usize, f64, f64)>], x: usize, y: usize| -> (f64, f64) {
+        if x < by_x.len() {
+            for &(ey, cp, fp) in &by_x[x] {
+                if ey == y {
+                    return (cp, fp);
+                }
+            }
+        }
+        (0.0, 0.0)
+    };
+
+    let mut matched_codons: Vec<(usize, usize, f64)> = Vec::new(); // (q_cod, local_ot_nt, post)
+    for c in 0..n_q_cod {
+        let qx = 3 * c;
+        let mut best_ot = usize::MAX;
+        let mut best_fine = 0.0f64;
+        let mut best_rank = 0.0f64;
+        for &(oty, c0, f0) in &edges_by_x[qx] {
+            if oty + 3 <= oriented_t.len() {
+                let (c1, f1) = lookup_xy(&edges_by_x, qx + 1, oty + 1);
+                let (c2, f2) = lookup_xy(&edges_by_x, qx + 2, oty + 2);
+                let mean_fine = (f0 + f1 + f2) / 3.0;
+                let mean_cod = (c0 + c1 + c2) / 3.0;
+                let rank_score = mean_fine + 0.15 * mean_cod;
+                if mean_fine >= 0.45 && rank_score > best_rank {
+                    best_fine = mean_fine;
+                    best_rank = rank_score;
+                    best_ot = oty;
+                }
+            }
+        }
+        if best_fine >= 0.45 && best_ot != usize::MAX {
+            if matched_codons.last().is_none_or(|&(_, pot, _)| best_ot >= pot + 2) {
+                matched_codons.push((c, best_ot, best_fine));
+            }
+        }
+    }
+
+    if matched_codons.is_empty() {
+        return (
+            OrfExtractionInfo {
+                start_nt: 0,
+                end_nt: 0,
+                len_nt: 0,
+                internal_stops: 0,
+                seq_nt: String::new(),
+            },
+            [0, 0],
+            [0, 0],
+            Vec::new(),
+        );
+    }
+
+    let (c_first, ot_s, _) = matched_codons[0];
+    let (c_last, ot_last_cod, _) = *matched_codons.last().unwrap();
+    let loc_qs = 3 * c_first;
+    let mut loc_qe = (3 * (c_last + 1)).min(q_len);
+    let mut ot_e = (ot_last_cod + 3).min(oriented_t.len());
+
+    let q_has_term_stop = q_len >= 3
+        && q_len.is_multiple_of(3)
+        && is_unambiguous_stop_triplet_bytes(
+            win_slice_q[q_len - 3],
+            win_slice_q[q_len - 2],
+            win_slice_q[q_len - 1],
+            gc,
+        );
+    let n_q_sense = n_q_cod.saturating_sub(usize::from(q_has_term_stop));
+    if q_has_term_stop
+        && c_last + 1 == n_q_sense
+        && loc_qe + 3 <= q_len
+        && ot_e + 3 <= oriented_t.len()
+        && is_unambiguous_stop_triplet_bytes(
+            oriented_t[ot_e],
+            oriented_t[ot_e + 1],
+            oriented_t[ot_e + 2],
+            gc,
+        )
+    {
+        loc_qe += 3;
+        ot_e += 3;
+    }
+
+    let mut spliced_orf: Vec<u8> = Vec::with_capacity(loc_qe.saturating_sub(loc_qs));
+    let mut seg_start = matched_codons[0].1;
+    let mut seg_end = (seg_start + 3).min(oriented_t.len());
+    for &(_, ot, _) in &matched_codons[1..] {
+        if ot >= seg_end && ot - seg_end <= 18 {
+            seg_end = (ot + 3).min(oriented_t.len());
+        } else {
+            spliced_orf.extend_from_slice(&oriented_t[seg_start..seg_end]);
+            seg_start = ot;
+            seg_end = (ot + 3).min(oriented_t.len());
+        }
+    }
+    spliced_orf.extend_from_slice(&oriented_t[seg_start..seg_end.max(ot_e)]);
+    let (internal_stops, _) = count_internal_stops_nt(&spliced_orf, gc, true);
+    let q_fwd = [q_win_start + loc_qs, q_win_start + loc_qe];
+    let t_fwd = map_t_span(ot_s, ot_e);
+
+    (
+        OrfExtractionInfo {
+            start_nt: q_fwd[0],
+            end_nt: q_fwd[1],
+            len_nt: spliced_orf.len(),
+            internal_stops,
+            seq_nt: String::from_utf8_lossy(&spliced_orf).into_owned(),
+        },
+        q_fwd,
+        t_fwd,
+        Vec::new(),
     )
 }
 
@@ -4300,7 +5439,11 @@ impl<'a> SearchContext<'a> {
         } else {
             GeneticCode::standard()
         };
-        let eff_mode = opts.mode.unwrap_or(index.opts.mode);
+        let eff_mode = if index.opts.mode == SeqMode::Protein {
+            SeqMode::Protein
+        } else {
+            opts.mode.unwrap_or(index.opts.mode)
+        };
         let target_cache = ShardedTargetCache::new(eff_mode, gc.clone(), 256);
         Self {
             index,
@@ -4334,9 +5477,29 @@ impl<'a> SearchContext<'a> {
         if q.raw_bytes.is_empty() || q.raw_bytes.len() < self.opts.min_len {
             return Vec::new();
         }
-        if self.opts.min_ka > 0.0 && !q.ka.is_some_and(|v| v >= self.opts.min_ka) {
+        if self.opts.min_ka > 0.0 {
+            let ka_ok = match q.ka {
+                Some(v) => v >= self.opts.min_ka,
+                None => self.opts.allow_missing_ka,
+            };
+            if !ka_ok {
+                return Vec::new();
+            }
+        }
+        if self.index.opts.mode != SeqMode::Protein && is_protein_query_bytes(&q.raw_bytes) {
+            eprintln!(
+                "[squint search warning] Query '{}' appears to be amino-acid (>15% E/F/I/L/P/Q) while targets are nucleotide ({:?}); skipping.",
+                q.id, self.index.opts.mode
+            );
             return Vec::new();
         }
+
+        let query_is_nt_on_prot = self.index.opts.mode == SeqMode::Protein
+            && matches!(
+                self.opts.mode,
+                None | Some(SeqMode::Protein) | Some(SeqMode::Hybrid)
+            )
+            && is_nucleotide_query_bytes(&q.raw_bytes);
 
         let mut rc_opt: Option<Vec<u8>> = None;
         #[cfg(not(target_arch = "wasm32"))]
@@ -4346,6 +5509,7 @@ impl<'a> SearchContext<'a> {
             &q.raw_bytes,
             &mut rc_opt,
             self.eff_mode,
+            query_is_nt_on_prot,
             self.opts.seed_mode,
             self.opts.strand,
             self.opts.max_candidates,
@@ -4383,6 +5547,15 @@ impl<'a> SearchContext<'a> {
         let tpa = self.perf.enabled.then(std::time::Instant::now);
 
         let q_len = q.raw_bytes.len();
+        let q_is_clean_sense_cds = self.index.opts.mode != SeqMode::Protein
+            && q_len >= 45
+            && q_len.is_multiple_of(3)
+            && count_internal_stops_nt(&q.raw_bytes, &self.gc, true).0 == 0;
+        let top_target = &self.index.targets[chains[0].target_idx as usize];
+        let top_target_is_genomic = self.index.opts.mode != SeqMode::Protein
+            && (!top_target.seq_bytes.len().is_multiple_of(3)
+                || count_internal_stops_nt(&top_target.seq_bytes, &self.gc, true).0 > 0);
+
         // Only treat as a partial-tract gene-conversion tie when >= 2 distinct genes tie closely in Stage 1
         // and the query is shorter than 75% of the top competing targets.
         let is_partial_conversion_tie = if chains.len() >= 2 {
@@ -4412,6 +5585,7 @@ impl<'a> SearchContext<'a> {
 
         let use_codon_fastpath = self.eff_mode == SeqMode::Hybrid
             && !is_partial_conversion_tie
+            && !(q_is_clean_sense_cds && top_target_is_genomic)
             && {
                 let ch = &chains[0];
                 if ch.anchors.len() < 2 {
@@ -4489,12 +5663,309 @@ impl<'a> SearchContext<'a> {
                 }
             }
 
+            let target_is_genomic = self.index.opts.mode != SeqMode::Protein
+                && (!target.seq_bytes.len().is_multiple_of(3)
+                    || count_internal_stops_nt(&target.seq_bytes, &self.gc, true).0 > 0);
+            let genomic_target_vs_sense_cds = matches!(
+                query_eval_mode,
+                SeqMode::Codon | SeqMode::Hybrid
+            ) && target_is_genomic
+                && q_is_clean_sense_cds;
+
+            if genomic_target_vs_sense_cds {
+                // Keep `query` in 5'->3' sense (`+`) and orient `t_slice` into 5'->3' coding sense!
+                let (q_fwd_s, q_fwd_e) = if ch.strand == '+' {
+                    (ch.q_start, ch.q_end)
+                } else {
+                    (
+                        q_len.saturating_sub(ch.q_end),
+                        q_len.saturating_sub(ch.q_start),
+                    )
+                };
+                let t_len = target.seq_bytes.len();
+                let max_unseeded = if ch.used_aa6 {
+                    self.opts.flank_bp + 240
+                } else {
+                    self.opts.flank_bp + 60
+                };
+                let ext_5p = q_fwd_s.min(max_unseeded) + 45;
+                let ext_3p = q_len.saturating_sub(q_fwd_e).min(max_unseeded) + 45;
+                let mut win_start = 3 * (q_fwd_s.saturating_sub(ext_5p) / 3);
+                let mut win_end = (3 * (((q_fwd_e + ext_3p).min(q_len) + 2) / 3)).min(q_len);
+                if win_end < win_start + 9 {
+                    win_start = 0;
+                    win_end = q_len;
+                }
+                let win_slice_q = &q.raw_bytes[win_start..win_end];
+
+                let q_left_span = q_fwd_s.saturating_sub(win_start) + 60;
+                let q_right_span = win_end.saturating_sub(q_fwd_e) + 60;
+                let raw_ts = ch.t_start.saturating_sub(q_left_span);
+                let raw_te = (ch.t_end + q_right_span).min(t_len);
+                let (t_win_start, t_win_end) = if t_len > (raw_te - raw_ts) + 180 {
+                    (raw_ts, raw_te.max((raw_ts + 3).min(t_len)))
+                } else {
+                    (0, t_len)
+                };
+                let t_slice = &target.seq_bytes[t_win_start..t_win_end];
+                let oriented_t: Vec<u8> = if ch.strand == '-' {
+                    reverse_complement_nt(t_slice)
+                } else {
+                    t_slice.to_vec()
+                };
+                let span_nt = if ch.used_aa6 {
+                    3 * self.index.opts.aa_k
+                } else {
+                    self.index.opts.k
+                };
+                let mut oriented_anchors: Vec<(usize, usize)> = if ch.strand == '+' {
+                    ch.anchors
+                        .iter()
+                        .filter_map(|&(tp, qp)| {
+                            (tp >= t_win_start
+                                && tp < t_win_end
+                                && qp >= win_start
+                                && qp < win_end)
+                                .then_some((qp - win_start, tp - t_win_start))
+                        })
+                        .collect()
+                } else {
+                    let mut v: Vec<(usize, usize)> = ch
+                        .anchors
+                        .iter()
+                        .filter_map(|&(tp, qp)| {
+                            if tp >= t_win_start
+                                && tp + span_nt <= t_win_end
+                                && qp + span_nt <= q_len
+                            {
+                                let ot = t_win_end - (tp + span_nt);
+                                let fq = q_len - (qp + span_nt);
+                                (fq >= win_start && fq < win_end)
+                                    .then_some((fq - win_start, ot))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    v.reverse();
+                    v
+                };
+                oriented_anchors.dedup_by(|a, b| a.0 == b.0 || a.1 == b.1);
+
+                match query_eval_mode {
+                    SeqMode::Hybrid => {
+                        let has_hint = !oriented_anchors.is_empty();
+                        let q_raw = RawSeq {
+                            id: q.id.clone(),
+                            raw_bytes: win_slice_q.to_vec(),
+                        };
+                        let enc_q = EncodedSeq::from_raw(&q_raw, SeqMode::Hybrid, &self.gc);
+                        let px_arc = Arc::new(if has_hint {
+                            PreparedSeq::new_without_seeds(enc_q, &self.gc)
+                        } else {
+                            PreparedSeq::new(enc_q, &self.gc)
+                        });
+                        let t_raw = RawSeq {
+                            id: target.target_id.clone(),
+                            raw_bytes: oriented_t.clone(),
+                        };
+                        let enc_t = EncodedSeq::from_raw(&t_raw, SeqMode::Hybrid, &self.gc);
+                        let py = if has_hint {
+                            PreparedSeq::new_without_seeds(enc_t, &self.gc)
+                        } else {
+                            PreparedSeq::new(enc_t, &self.gc)
+                        };
+
+                        if self.opts.top_k == 1
+                            && second_gene_dl2 > 0.0
+                            && cand_gid != best_gene_id
+                        {
+                            let kraft_max_dl = 0.5 * (px_arc.l0_nats + py.l0_nats);
+                            if kraft_max_dl <= second_gene_dl2 {
+                                continue;
+                            }
+                        }
+
+                        let corridor = if has_hint {
+                            build_corridor_from_seed_hints_prepared(
+                                &px_arc,
+                                &py,
+                                &oriented_anchors,
+                            )
+                        } else {
+                            build_anchor_corridor(&px_arc, &py, &self.gc)
+                        };
+                        let fuse_sole_hybrid = has_hint && chains.len() == 1;
+                        let (res, fwd_state) = evaluate_hybrid_pair_homology_for_search(
+                            &px_arc,
+                            None,
+                            &py,
+                            &self.gc,
+                            Some(corridor),
+                            fuse_sole_hybrid,
+                            Vec::new(),
+                            0.0,
+                        );
+                        let dl = res.mdl_gain_nats;
+                        if cand_gid == best_gene_id || best_gene_id.is_empty() {
+                            if dl > best_gene_dl1 {
+                                best_gene_dl1 = dl;
+                                best_gene_id = cand_gid;
+                            }
+                        } else if dl > best_gene_dl1 {
+                            second_gene_dl2 = second_gene_dl2.max(best_gene_dl1);
+                            best_gene_dl1 = dl;
+                            best_gene_id = cand_gid;
+                        } else if dl > second_gene_dl2 {
+                            second_gene_dl2 = dl;
+                        }
+                        evals.push(EvaluatedCandidate {
+                            target_idx: ch.target_idx,
+                            strand: ch.strand,
+                            eval_mode: SeqMode::Hybrid,
+                            win_start,
+                            win_end,
+                            t_win_start,
+                            t_win_end,
+                            frame_in_win: 0,
+                            t_frame_off: 0,
+                            genomic_target_vs_sense_cds: true,
+                            query_is_nt_on_prot: false,
+                            oriented_t_slice: Some(oriented_t),
+                            px: px_arc,
+                            hybrid_cache: None,
+                            py,
+                            res,
+                            fwd_state,
+                        });
+                    }
+                    SeqMode::Codon => {
+                        let mut votes = [0usize; 3];
+                        for &(fq_l, ot_l) in &oriented_anchors {
+                            let f = (ot_l + 3 - (fq_l % 3)) % 3;
+                            votes[f] += 1;
+                        }
+                        let t_frame = (0..3).max_by_key(|&f| votes[f]).unwrap_or(0);
+                        if oriented_t.len() < t_frame + 9 || win_slice_q.len() < 9 {
+                            continue;
+                        }
+                        let ot_cod_len = 3 * ((oriented_t.len() - t_frame) / 3);
+                        let ot_cod_slice = &oriented_t[t_frame..t_frame + ot_cod_len];
+                        let local_hints: Vec<(usize, usize)> = oriented_anchors
+                            .iter()
+                            .filter_map(|&(fq_l, ot_l)| {
+                                let lo_ot = ot_l.checked_sub(t_frame)?;
+                                ((ot_l + 3 - (fq_l % 3)) % 3 == t_frame)
+                                    .then_some((fq_l / 3, lo_ot / 3))
+                            })
+                            .collect();
+                        let has_hint = !local_hints.is_empty();
+                        let q_raw = RawSeq {
+                            id: q.id.clone(),
+                            raw_bytes: win_slice_q.to_vec(),
+                        };
+                        let enc_q = EncodedSeq::from_raw(&q_raw, SeqMode::Codon, &self.gc);
+                        let px_arc = Arc::new(if has_hint {
+                            PreparedSeq::new_without_seeds(enc_q, &self.gc)
+                        } else {
+                            PreparedSeq::new(enc_q, &self.gc)
+                        });
+                        let t_raw = RawSeq {
+                            id: target.target_id.clone(),
+                            raw_bytes: ot_cod_slice.to_vec(),
+                        };
+                        let mut enc_t = EncodedSeq::from_raw(&t_raw, SeqMode::Codon, &self.gc);
+                        let mut fs_events = Vec::new();
+                        let mut fs_pen = 0.0;
+                        if enc_t.has_unambiguous_internal_stop || ch.used_aa6 {
+                            if let Some((rep_t, evs, pen)) =
+                                attempt_frameshift_repair(&px_arc.seq, &enc_t, &self.gc)
+                            {
+                                enc_t = rep_t;
+                                fs_events = evs;
+                                fs_pen = pen;
+                            }
+                        }
+                        let py = if has_hint {
+                            PreparedSeq::new_without_seeds(enc_t, &self.gc)
+                        } else {
+                            PreparedSeq::new(enc_t, &self.gc)
+                        };
+
+                        if self.opts.top_k == 1
+                            && second_gene_dl2 > 0.0
+                            && cand_gid != best_gene_id
+                        {
+                            let kraft_max_dl = 0.5 * (px_arc.l0_nats + py.l0_nats);
+                            if kraft_max_dl <= second_gene_dl2 {
+                                continue;
+                            }
+                        }
+
+                        let corridor = if has_hint {
+                            build_corridor_from_seed_hints_prepared(&px_arc, &py, &local_hints)
+                        } else {
+                            build_anchor_corridor(&px_arc, &py, &self.gc)
+                        };
+                        let (res, fwd_state) = evaluate_pair_homology_for_search(
+                            &px_arc,
+                            &py,
+                            &self.gc,
+                            tables_opt.as_ref().unwrap(),
+                            Some(corridor),
+                            has_hint,
+                            false,
+                            fs_events,
+                            fs_pen,
+                        );
+                        let dl = res.mdl_gain_nats;
+                        if cand_gid == best_gene_id || best_gene_id.is_empty() {
+                            if dl > best_gene_dl1 {
+                                best_gene_dl1 = dl;
+                                best_gene_id = cand_gid;
+                            }
+                        } else if dl > best_gene_dl1 {
+                            second_gene_dl2 = second_gene_dl2.max(best_gene_dl1);
+                            best_gene_dl1 = dl;
+                            best_gene_id = cand_gid;
+                        } else if dl > second_gene_dl2 {
+                            second_gene_dl2 = dl;
+                        }
+                        evals.push(EvaluatedCandidate {
+                            target_idx: ch.target_idx,
+                            strand: ch.strand,
+                            eval_mode: SeqMode::Codon,
+                            win_start,
+                            win_end,
+                            t_win_start,
+                            t_win_end,
+                            frame_in_win: 0,
+                            t_frame_off: t_frame,
+                            genomic_target_vs_sense_cds: true,
+                            query_is_nt_on_prot: false,
+                            oriented_t_slice: Some(oriented_t),
+                            px: px_arc,
+                            hybrid_cache: None,
+                            py,
+                            res,
+                            fwd_state,
+                        });
+                    }
+                    SeqMode::Protein | SeqMode::Dna => {}
+                }
+                continue;
+            }
+
             let oriented_q: &[u8] = if ch.strand == '+' {
                 &q.raw_bytes
             } else {
                 rc_opt.get_or_insert_with(|| reverse_complement_nt(&q.raw_bytes))
             };
-            let t_len = target.seq_bytes.len();
+            let t_len = if query_is_nt_on_prot {
+                target.seq_bytes.len().saturating_mul(3)
+            } else {
+                target.seq_bytes.len()
+            };
             // Bound unseeded flank extension around the Stage-1 anchor span so long non-coding UTRs or
             // partial exon fragments never drag thousands of unrelated bases into Stage-2 DP!
             let max_unseeded = if ch.used_aa6 {
@@ -4529,6 +6000,123 @@ impl<'a> SearchContext<'a> {
                 }
             }
             let win_slice = &oriented_q[win_start..win_end];
+
+            if query_is_nt_on_prot {
+                let t_len_aa = target.seq_bytes.len();
+                let q_left_span = ch.q_start.saturating_sub(win_start) + 60;
+                let q_right_span = win_end.saturating_sub(ch.q_end) + 60;
+                let raw_ts = ch.t_start.saturating_sub(q_left_span);
+                let raw_te = (ch.t_end + q_right_span).min(t_len);
+                let (t_win_start_aa, t_win_end_aa) = if t_len > (raw_te - raw_ts) + 180 {
+                    let ts_aa = raw_ts / 3;
+                    let te_aa = ((raw_te + 2) / 3).min(t_len_aa);
+                    (ts_aa, te_aa.max((ts_aa + 1).min(t_len_aa)))
+                } else {
+                    (0, t_len_aa)
+                };
+                let use_full_target = t_win_start_aa == 0 && t_win_end_aa == t_len_aa;
+                let frame_in_win = dominant_frame_offset_in_win(&ch.anchors, win_start);
+                if win_slice.len() < frame_in_win + 9 {
+                    continue;
+                }
+                let aa_idx = translate_frame_aa(win_slice, frame_in_win, &self.gc);
+                if aa_idx.len() < 3 {
+                    continue;
+                }
+                let aa_bytes: Vec<u8> = aa_idx
+                    .iter()
+                    .map(|&a| {
+                        if (a as usize) < 20 {
+                            crate::alphabet::AA_CHARS[a as usize]
+                        } else {
+                            b'X'
+                        }
+                    })
+                    .collect();
+                let px_arc: Arc<PreparedSeq> = if use_full_target {
+                    Arc::clone(&self.target_cache.get_or_build(target).prep)
+                } else {
+                    let raw_t = RawSeq {
+                        id: target.target_id.clone(),
+                        raw_bytes: target.seq_bytes[t_win_start_aa..t_win_end_aa].to_vec(),
+                    };
+                    Arc::new(PreparedSeq::new(
+                        EncodedSeq::from_raw(&raw_t, SeqMode::Protein, &self.gc),
+                        &self.gc,
+                    ))
+                };
+                let q_raw = RawSeq {
+                    id: q.id.clone(),
+                    raw_bytes: aa_bytes,
+                };
+                let py = PreparedSeq::new(
+                    EncodedSeq::from_raw(&q_raw, SeqMode::Protein, &self.gc),
+                    &self.gc,
+                );
+                let t_win_start_nt = 3 * t_win_start_aa;
+                let t_win_end_nt = 3 * t_win_end_aa;
+                let local_aa_hints: Vec<(usize, usize)> = ch
+                    .anchors
+                    .iter()
+                    .filter_map(|&(tp, qp)| {
+                        let local_q = qp.checked_sub(win_start)?;
+                        let f = (local_q + 3 - (tp % 3)) % 3;
+                        (f == frame_in_win
+                            && tp >= t_win_start_nt
+                            && tp < t_win_end_nt
+                            && qp >= win_start + frame_in_win
+                            && qp < win_end)
+                            .then_some((
+                                (tp - t_win_start_nt) / 3,
+                                (qp - win_start - frame_in_win) / 3,
+                            ))
+                    })
+                    .collect();
+                let max_drift_aa = local_aa_hints
+                    .windows(2)
+                    .map(|w| (w[1].0.abs_diff(w[0].0)).abs_diff(w[1].1.abs_diff(w[0].1)))
+                    .max()
+                    .unwrap_or(0);
+                let corridor = if local_aa_hints.len() >= 2 && max_drift_aa <= 64 {
+                    Some(build_corridor_from_seed_hints_prepared(
+                        &px_arc,
+                        &py,
+                        &local_aa_hints,
+                    ))
+                } else {
+                    None
+                };
+                let (res, fwd_state) = evaluate_pair_homology_prepared_with_corridor(
+                    &px_arc,
+                    &py,
+                    &self.gc,
+                    tables_opt.as_ref().unwrap(),
+                    corridor,
+                    false,
+                    Vec::new(),
+                    0.0,
+                );
+                evals.push(EvaluatedCandidate {
+                    target_idx: ch.target_idx,
+                    strand: ch.strand,
+                    eval_mode: SeqMode::Protein,
+                    win_start,
+                    win_end,
+                    t_win_start: t_win_start_aa,
+                    t_win_end: t_win_end_aa,
+                    frame_in_win,
+                    t_frame_off: 0,
+                    genomic_target_vs_sense_cds: false,
+                    query_is_nt_on_prot: true,
+                    oriented_t_slice: None,
+                    px: px_arc,
+                    hybrid_cache: None,
+                    py,
+                    res,
+                    fwd_state,
+                });
+                continue;
+            }
 
             // Target-side window localization whenever target exceeds the plausible homologous span by > 180 bp:
             let is_nt_coding = matches!(query_eval_mode, SeqMode::Hybrid | SeqMode::Codon);
@@ -4647,6 +6235,10 @@ impl<'a> SearchContext<'a> {
                         t_win_start,
                         t_win_end,
                         frame_in_win: 0,
+                        t_frame_off: 0,
+                        genomic_target_vs_sense_cds: false,
+                        query_is_nt_on_prot: false,
+                        oriented_t_slice: None,
                         px: px_arc,
                         hybrid_cache: hc_opt,
                         py,
@@ -4783,6 +6375,10 @@ impl<'a> SearchContext<'a> {
                         t_win_start,
                         t_win_end,
                         frame_in_win,
+                        t_frame_off: 0,
+                        genomic_target_vs_sense_cds: false,
+                        query_is_nt_on_prot: false,
+                        oriented_t_slice: None,
                         px: px_arc,
                         hybrid_cache: None,
                         py,
@@ -4830,6 +6426,10 @@ impl<'a> SearchContext<'a> {
                         t_win_start,
                         t_win_end,
                         frame_in_win: 0,
+                        t_frame_off: 0,
+                        genomic_target_vs_sense_cds: false,
+                        query_is_nt_on_prot: false,
+                        oriented_t_slice: None,
                         px: px_arc,
                         hybrid_cache: None,
                         py,
@@ -4968,40 +6568,77 @@ impl<'a> SearchContext<'a> {
             let torf = self.perf.enabled.then(std::time::Instant::now);
 
             let target = &self.index.targets[ev.target_idx as usize];
-            let target_view = if ev.t_win_start == 0 && ev.t_win_end == target.seq_bytes.len() {
-                Cow::Borrowed(target)
-            } else {
-                Cow::Owned(IndexedTarget {
-                    target_idx: target.target_idx,
-                    target_id: target.target_id.clone(),
-                    logical_gene_id: target.logical_gene_id.clone(),
-                    seq_bytes: target.seq_bytes[ev.t_win_start..ev.t_win_end].to_vec(),
-                    has_terminal_stop: target.has_terminal_stop
-                        && ev.t_win_end == target.seq_bytes.len(),
-                })
-            };
-            let oriented_q: Cow<'_, [u8]> = if ev.strand == '+' {
-                Cow::Borrowed(&q.raw_bytes)
-            } else {
-                Cow::Borrowed(rc_opt.as_deref().unwrap())
-            };
-            let win_bytes = &oriented_q[ev.win_start..ev.win_end];
-            let (orf_info, q_span_fwd, local_t_span_nt, frameshifts) =
-                extract_coding_orf_from_winner(
-                    &target_view,
-                    win_bytes,
-                    ev.win_start,
-                    q_len,
-                    ev.strand,
-                    ev.frame_in_win,
-                    ev.eval_mode,
-                    &ev.res,
-                    &self.gc,
-                );
-            let t_span_nt = [
-                ev.t_win_start + local_t_span_nt[0],
-                ev.t_win_start + local_t_span_nt[1],
-            ];
+            let (orf_info, q_span_fwd, t_span_nt, frameshifts) =
+                if ev.genomic_target_vs_sense_cds {
+                    let win_slice_q = &q.raw_bytes[ev.win_start..ev.win_end];
+                    let oriented_t = ev.oriented_t_slice.as_deref().unwrap();
+                    extract_genomic_target_orf_from_winner(
+                        win_slice_q,
+                        ev.win_start,
+                        oriented_t,
+                        ev.t_win_start,
+                        ev.t_win_end,
+                        ev.strand,
+                        ev.t_frame_off,
+                        ev.eval_mode,
+                        &ev.res,
+                        &self.gc,
+                    )
+                } else if ev.query_is_nt_on_prot {
+                    let oriented_q: Cow<'_, [u8]> = if ev.strand == '+' {
+                        Cow::Borrowed(&q.raw_bytes)
+                    } else {
+                        Cow::Borrowed(rc_opt.as_deref().unwrap())
+                    };
+                    let win_bytes = &oriented_q[ev.win_start..ev.win_end];
+                    extract_protein_nt_orf_from_winner(
+                        win_bytes,
+                        ev.win_start,
+                        q_len,
+                        ev.strand,
+                        ev.frame_in_win,
+                        ev.t_win_start,
+                        &ev.res,
+                        &self.gc,
+                    )
+                } else {
+                    let target_view = if ev.t_win_start == 0 && ev.t_win_end == target.seq_bytes.len()
+                    {
+                        Cow::Borrowed(target)
+                    } else {
+                        Cow::Owned(IndexedTarget {
+                            target_idx: target.target_idx,
+                            target_id: target.target_id.clone(),
+                            logical_gene_id: target.logical_gene_id.clone(),
+                            seq_bytes: target.seq_bytes[ev.t_win_start..ev.t_win_end].to_vec(),
+                            has_terminal_stop: target.has_terminal_stop
+                                && ev.t_win_end == target.seq_bytes.len(),
+                        })
+                    };
+                    let oriented_q: Cow<'_, [u8]> = if ev.strand == '+' {
+                        Cow::Borrowed(&q.raw_bytes)
+                    } else {
+                        Cow::Borrowed(rc_opt.as_deref().unwrap())
+                    };
+                    let win_bytes = &oriented_q[ev.win_start..ev.win_end];
+                    let (oi, qf, local_ts, fs) = extract_coding_orf_from_winner(
+                        &target_view,
+                        win_bytes,
+                        ev.win_start,
+                        q_len,
+                        ev.strand,
+                        ev.frame_in_win,
+                        ev.eval_mode,
+                        &ev.res,
+                        &self.gc,
+                    );
+                    (
+                        oi,
+                        qf,
+                        [ev.t_win_start + local_ts[0], ev.t_win_start + local_ts[1]],
+                        fs,
+                    )
+                };
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(t) = torf {
                 self.perf.orf_us.fetch_add(
@@ -5461,11 +7098,28 @@ pub fn apply_patches_to_targets_full(
 // -----------------------------------------------------------------------------
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_max_occ_arg(val: &str) -> Result<(usize, bool), String> {
+    let low = val.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "auto" | "0" => Ok((0, false)),
+        "unlimited" | "unbounded" | "none" | "inf" => Ok((0, true)),
+        _ => {
+            let n = val
+                .parse::<usize>()
+                .map_err(|e| format!("Invalid --max-occ '{val}': {e}"))?;
+            Ok((n, false))
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_cli_index(args: &[String]) -> Result<(), String> {
     let mut in_path: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut opts = IndexOptions::default();
     let mut mode_explicit = false;
+    let mut aa_k_explicit = false;
+    let mut aa_w_explicit = false;
     let mut threads: Option<usize> = None;
 
     let mut i = 0usize;
@@ -5480,7 +7134,7 @@ pub fn run_cli_index(args: &[String]) -> Result<(), String> {
         match flag {
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: squint index <targets.fa|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ 0] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]"
+                    "Usage: squint index <targets.fa|targets.fa.gz|targets.fa.zst|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--aa-alphabet biophys8|murphy10] [--murphy10] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ <N|auto|unlimited>] [--no-max-occ] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]"
                 );
                 return Ok(());
             }
@@ -5497,6 +7151,8 @@ pub fn run_cli_index(args: &[String]) -> Result<(), String> {
                 mode_explicit = m.to_ascii_lowercase() != "auto";
             }
             "--seed-mode" => opts.seed_mode = SeedMode::parse_str(next_val(&mut i)?)?,
+            "--aa-alphabet" => opts.aa_alphabet = AaAlphabet::parse_str(next_val(&mut i)?)?,
+            "--murphy10" => opts.aa_alphabet = AaAlphabet::Murphy10,
             "--k" => {
                 opts.k = next_val(&mut i)?
                     .parse()
@@ -5510,17 +7166,23 @@ pub fn run_cli_index(args: &[String]) -> Result<(), String> {
             "--aa-k" => {
                 opts.aa_k = next_val(&mut i)?
                     .parse()
-                    .map_err(|e| format!("Invalid --aa-k: {e}"))?
+                    .map_err(|e| format!("Invalid --aa-k: {e}"))?;
+                aa_k_explicit = true;
             }
             "--aa-w" => {
                 opts.aa_w = next_val(&mut i)?
                     .parse()
-                    .map_err(|e| format!("Invalid --aa-w: {e}"))?
+                    .map_err(|e| format!("Invalid --aa-w: {e}"))?;
+                aa_w_explicit = true;
             }
             "--max-occ" => {
-                opts.max_occ = next_val(&mut i)?
-                    .parse()
-                    .map_err(|e| format!("Invalid --max-occ: {e}"))?
+                let (mo, unb) = parse_max_occ_arg(next_val(&mut i)?)?;
+                opts.max_occ = mo;
+                opts.unbounded_max_occ = unb;
+            }
+            "--no-max-occ" => {
+                opts.max_occ = 0;
+                opts.unbounded_max_occ = true;
             }
             "--hdb-target" => opts.hdb_target = HdbTargetPolicy::parse_str(next_val(&mut i)?)?,
             "--mito-tga-trp" => opts.mito_tga_trp = true,
@@ -5538,6 +7200,15 @@ pub fn run_cli_index(args: &[String]) -> Result<(), String> {
             other => return Err(format!("Unrecognized squint index argument: '{other}'")),
         }
         i += 1;
+    }
+
+    if opts.aa_alphabet == AaAlphabet::Murphy10 {
+        if !aa_k_explicit {
+            opts.aa_k = 8;
+        }
+        if !aa_w_explicit {
+            opts.aa_w = 4;
+        }
     }
 
     let (Some(ip), Some(op)) = (in_path, out_path) else {
@@ -5559,12 +7230,13 @@ pub fn run_cli_index(args: &[String]) -> Result<(), String> {
             opts.mode = SeqMode::Protein;
         }
     }
-    let idx = SquintIndex::build(&raw_targets, opts);
+    let idx = SquintIndex::build_owned(raw_targets, opts);
     idx.write_to_file(Path::new(&op))?;
     eprintln!(
-        "[squint index] targets={} | mode={:?} | nt_keys={} (postings={}) | aa_keys={} (postings={}) | max_occ={} | wrote '{}' in {:.2}s",
+        "[squint index] targets={} | mode={:?} | aa_alpha={:?} | nt_keys={} (postings={}) | aa_keys={} (postings={}) | max_occ={} | wrote '{}' in {:.2}s",
         idx.targets.len(),
         idx.opts.mode,
+        idx.opts.aa_alphabet,
         idx.nt_table.keys.len(),
         idx.nt_table.postings.len(),
         idx.aa_table.keys.len(),
@@ -5758,20 +7430,8 @@ fn open_fasta_stream_reader(qp: &str) -> Result<(Box<dyn BufRead>, Option<std::p
     if qp == "-" {
         let stdin = Box::leak(Box::new(io::stdin()));
         Ok((Box::new(BufReader::with_capacity(1 << 20, stdin.lock())), None))
-    } else if qp.ends_with(".zst") {
-        let mut child = std::process::Command::new("zstd")
-            .args(["-dc", "-q", qp])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Failed spawning 'zstd -dc -q {qp}': {e}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("Failed capturing stdout of zstd for '{qp}'"))?;
-        Ok((Box::new(BufReader::with_capacity(1 << 20, stdout)), Some(child)))
     } else {
-        let f = File::open(qp).map_err(|e| format!("Failed opening FASTA '{qp}': {e}"))?;
-        Ok((Box::new(BufReader::with_capacity(1 << 20, f)), None))
+        open_path_buf_reader(Path::new(qp))
     }
 }
 
@@ -6308,6 +7968,16 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
     let mut adjudicate_fs_path: Option<String> = None;
     let mut out_fs_path: Option<String> = None;
     let mut opts = SearchOptions::default();
+    let mut idx_k_opt: Option<usize> = None;
+    let mut idx_w_opt: Option<usize> = None;
+    let mut idx_aa_k_opt: Option<usize> = None;
+    let mut idx_aa_w_opt: Option<usize> = None;
+    let mut idx_max_occ: usize = 0;
+    let mut idx_unbounded_max_occ = false;
+    let mut idx_aa_alphabet = AaAlphabet::Biophys8;
+    let mut mode_explicit = false;
+    let mut seed_mode_explicit = false;
+    let mut noncoding = false;
     let mut threads: Option<usize> = None;
 
     let mut i = 0usize;
@@ -6322,7 +7992,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         match flag {
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--strand both|plus|minus] [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]"
+                    "Usage: squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|queries.fa.zst|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--aa-alphabet biophys8|murphy10] [--murphy10] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ <N|auto|unlimited>] [--no-max-occ] [--strand both|plus|minus] [--noncoding] [--allow-missing-ka] [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]"
                 );
                 return Ok(());
             }
@@ -6339,8 +8009,53 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
                     "hybrid" => Some(SeqMode::Hybrid),
                     other => return Err(format!("Unknown --mode '{other}'")),
                 };
+                mode_explicit = m.to_ascii_lowercase() != "auto";
             }
-            "--seed-mode" => opts.seed_mode = SeedMode::parse_str(next_val(&mut i)?)?,
+            "--seed-mode" => {
+                opts.seed_mode = SeedMode::parse_str(next_val(&mut i)?)?;
+                seed_mode_explicit = opts.seed_mode != SeedMode::Auto;
+            }
+            "--aa-alphabet" => idx_aa_alphabet = AaAlphabet::parse_str(next_val(&mut i)?)?,
+            "--murphy10" => idx_aa_alphabet = AaAlphabet::Murphy10,
+            "--k" => {
+                idx_k_opt = Some(
+                    next_val(&mut i)?
+                        .parse()
+                        .map_err(|e| format!("Invalid --k: {e}"))?,
+                )
+            }
+            "--w" => {
+                idx_w_opt = Some(
+                    next_val(&mut i)?
+                        .parse()
+                        .map_err(|e| format!("Invalid --w: {e}"))?,
+                )
+            }
+            "--aa-k" => {
+                idx_aa_k_opt = Some(
+                    next_val(&mut i)?
+                        .parse()
+                        .map_err(|e| format!("Invalid --aa-k: {e}"))?,
+                )
+            }
+            "--aa-w" => {
+                idx_aa_w_opt = Some(
+                    next_val(&mut i)?
+                        .parse()
+                        .map_err(|e| format!("Invalid --aa-w: {e}"))?,
+                )
+            }
+            "--max-occ" => {
+                let (mo, unb) = parse_max_occ_arg(next_val(&mut i)?)?;
+                idx_max_occ = mo;
+                idx_unbounded_max_occ = unb;
+            }
+            "--no-max-occ" => {
+                idx_max_occ = 0;
+                idx_unbounded_max_occ = true;
+            }
+            "--noncoding" => noncoding = true,
+            "--allow-missing-ka" => opts.allow_missing_ka = true,
             "--strand" => opts.strand = StrandMode::parse_str(next_val(&mut i)?)?,
             "--min-ka" => {
                 opts.min_ka = next_val(&mut i)?
@@ -6444,6 +8159,16 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
+    if noncoding {
+        if !mode_explicit {
+            opts.mode = Some(SeqMode::Dna);
+        }
+        if !seed_mode_explicit {
+            opts.seed_mode = SeedMode::Nt;
+        }
+        opts.allow_missing_ka = true;
+    }
+
     let (Some(tp), Some(qp)) = (target_path, query_path) else {
         return Err(
             "Usage: squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [options]"
@@ -6471,30 +8196,50 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         } else {
             SeqMode::Hybrid
         });
-        let idx_opts = IndexOptions {
+        let mut idx_opts = IndexOptions {
             mode: idx_mode,
             seed_mode: if opts.seed_mode == SeedMode::Auto {
                 SeedMode::Both
             } else {
                 opts.seed_mode
             },
+            max_occ: idx_max_occ,
+            unbounded_max_occ: idx_unbounded_max_occ,
+            aa_alphabet: idx_aa_alphabet,
             mito_tga_trp: opts.mito_tga_trp,
             ..IndexOptions::default()
         };
-        SquintIndex::build(&raw_targets, idx_opts)
+        if idx_aa_alphabet == AaAlphabet::Murphy10 {
+            idx_opts.aa_k = idx_aa_k_opt.unwrap_or(8);
+            idx_opts.aa_w = idx_aa_w_opt.unwrap_or(4);
+        } else {
+            if let Some(v) = idx_aa_k_opt {
+                idx_opts.aa_k = v;
+            }
+            if let Some(v) = idx_aa_w_opt {
+                idx_opts.aa_w = v;
+            }
+        }
+        if let Some(v) = idx_k_opt {
+            idx_opts.k = v;
+        }
+        if let Some(v) = idx_w_opt {
+            idx_opts.w = v;
+        }
+        SquintIndex::build_owned(raw_targets, idx_opts)
     };
 
-    let eff_is_protein = opts.mode.unwrap_or(index.opts.mode) == SeqMode::Protein;
+    let eff_is_protein = index.opts.mode == SeqMode::Protein;
 
     // Load optional `--self-anchor`, `--splice-targets`, and `--contam-db`
     let defective_seqs: Vec<RawSeq> = if let Some(ref sp) = splice_targets_path {
-        let s = fs::read_to_string(sp).map_err(|e| format!("Failed reading '{sp}': {e}"))?;
+        let s = read_fasta_text_auto(Path::new(sp))?;
         parse_sequences_str(&s).0
     } else {
         Vec::new()
     };
     let self_seqs: Vec<RawSeq> = if let Some(ref sap) = self_anchor_path {
-        let s = fs::read_to_string(sap).map_err(|e| format!("Failed reading '{sap}': {e}"))?;
+        let s = read_fasta_text_auto(Path::new(sap))?;
         parse_sequences_str(&s).0
     } else if !defective_seqs.is_empty() {
         // Default `--self-anchor` to `--splice-targets` when not given separately!
@@ -6503,7 +8248,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         Vec::new()
     };
     let contam_seqs: Vec<RawSeq> = if let Some(ref cp) = contam_db_path {
-        let s = fs::read_to_string(cp).map_err(|e| format!("Failed reading '{cp}': {e}"))?;
+        let s = read_fasta_text_auto(Path::new(cp))?;
         parse_sequences_str(&s).0
     } else {
         Vec::new()
@@ -6538,7 +8283,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
                     .to_string(),
             );
         }
-        let s = fs::read_to_string(pp).map_err(|e| format!("Failed reading '{pp}': {e}"))?;
+        let s = read_fasta_text_auto(Path::new(pp))?;
         let raw_p = parse_sequences_str(&s).0;
         parse_pan_species_cds_fa(&raw_p, &phylo_tax_map, eff_is_protein)
     } else {
@@ -6581,6 +8326,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
 
     let batch_size = opts.batch_size;
     let min_ka = opts.min_ka;
+    let allow_missing_ka = opts.allow_missing_ka;
     let min_len = opts.min_len;
     let min_margin = opts.min_margin;
     let relative_ka_frac = opts.relative_ka_frac;
@@ -6639,18 +8385,20 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
 
     let mut seen_kas: Vec<f32> = Vec::new();
 
-    std::thread::scope(|scope| -> Result<(), String> {
+    let (seen_headers, seen_with_ka) = std::thread::scope(|scope| -> Result<(usize, usize), String> {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<QueryRecord>, String>>(2);
-        let reader_handle = scope.spawn(move || {
+        let reader_handle = scope.spawn(move || -> (usize, usize) {
             let (buf_read, mut child_opt) = match open_fasta_stream_reader(qp_ref) {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = tx.send(Err(e));
-                    return;
+                    return (0, 0);
                 }
             };
             let mut stream =
-                StreamingFastaBatchReader::new(buf_read, min_ka, min_len, eff_is_protein);
+                StreamingFastaBatchReader::new(buf_read, min_ka, min_len, eff_is_protein)
+                    .with_allow_missing_ka(allow_missing_ka)
+                    .with_prot_mismatch_guard(!eff_is_protein);
             loop {
                 match stream.next_batch(batch_size) {
                     Ok(batch) if batch.is_empty() => break,
@@ -6668,6 +8416,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
             if let Some(ref mut child) = child_opt {
                 let _ = child.wait();
             }
+            (stream.seen_headers(), stream.seen_with_ka())
         });
 
         for msg in rx {
@@ -6713,11 +8462,19 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        if reader_handle.join().is_err() {
-            return Err("Reader thread panicked during FASTA streaming".to_string());
+        match reader_handle.join() {
+            Ok(counts) => Ok(counts),
+            Err(_) => Err("Reader thread panicked during FASTA streaming".to_string()),
         }
-        Ok(())
     })?;
+
+    if min_ka > 0.0 && !allow_missing_ka && total_queries == 0 && seen_headers > 0 && seen_with_ka == 0
+    {
+        eprintln!(
+            "[squint search warning] --min-ka {:.2} dropped all {} input query records because 0 headers carried a `ka=` / `ka:f:` abundance tag; pass --allow-missing-ka or --noncoding to retain queries without `ka` tags.",
+            min_ka, seen_headers
+        );
+    }
 
     let mut post_patch_s = 0.0f64;
     if need_post_pass {
@@ -8798,5 +10555,518 @@ mod tests {
         assert!(p_bytes[399..489].iter().all(|&b| b == b'N'));
         // Downstream spliced exon + 3' suffix matches expected sequence byte-for-byte
         assert_eq!(&p_bytes[489..], expected_downstream.as_slice());
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 25 (v0.2.3): Minus-Strand Polarity Symmetry & Genomic-Target Splicing
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_v023_minus_strand_and_genomic_target_splicing() {
+        let gc = GeneticCode::standard();
+        // Build a 120-codon (360 bp) clean 5'->3' sense CDS split into two 180-bp exons
+        let full_cds = make_synthetic_cds(25_001, 120, true); // 360 bp
+        let exon1 = &full_cds[..180];
+        let exon2 = &full_cds[180..];
+        // Construct a canonical GT..AG intron (180 bp) containing in-frame stop codons
+        let mut intron = b"GTAAGT".to_vec();
+        intron.extend_from_slice(b"TAATAGTGA"); // stops inside intron
+        intron.extend_from_slice(&make_random_nt(25_002, 159, [26, 24, 24, 26]));
+        intron.extend_from_slice(b"TTGCAG");
+        assert_eq!(intron.len(), 180);
+
+        let flank_l = make_random_nt(25_003, 97, [25, 25, 25, 25]); // non-mod-3!
+        let flank_r = make_random_nt(25_004, 110, [25, 25, 25, 25]);
+        let mut genomic_plus = Vec::new();
+        genomic_plus.extend_from_slice(&flank_l);
+        genomic_plus.extend_from_slice(exon1);
+        genomic_plus.extend_from_slice(&intron);
+        genomic_plus.extend_from_slice(exon2);
+        genomic_plus.extend_from_slice(&flank_r);
+        let genomic_minus = reverse_complement_nt(&genomic_plus);
+
+        // Diverged synonymous CDS query (to force aa6 seeding as well as Hybrid splicing!)
+        let mut query_cds = full_cds.clone();
+        for c in (2..118).step_by(3) {
+            let alt = flip_synonymous_codon(&query_cds[3 * c..3 * c + 3], &gc);
+            query_cds[3 * c..3 * c + 3].copy_from_slice(&alt);
+        }
+
+        // Test BOTH `+` and `-` genomic targets under `--seed-mode aa6` (and `both`)
+        for (label, t_seq, expected_strand) in [
+            ("GENOMIC_PLUS", genomic_plus.clone(), '+'),
+            ("GENOMIC_MINUS", genomic_minus.clone(), '-'),
+        ] {
+            let idx = SquintIndex::build(
+                &[
+                    RawSeq {
+                        id: label.to_string(),
+                        raw_bytes: t_seq.clone(),
+                    },
+                    RawSeq {
+                        id: "DECOY_GENOMIC".to_string(),
+                        raw_bytes: make_random_nt(25_099, 800, [25, 25, 25, 25]),
+                    },
+                ],
+                IndexOptions {
+                    mode: SeqMode::Hybrid,
+                    seed_mode: SeedMode::Both,
+                    ..IndexOptions::default()
+                },
+            );
+            assert!(
+                idx.has_rev_aa_seeds(),
+                "Expected 6-frame minus-strand seeds on genomic target"
+            );
+            let aux = SearchAuxDbs::empty();
+            for sm in [SeedMode::Aa6, SeedMode::Both] {
+                let ctx = SearchContext::new(
+                    &idx,
+                    SearchOptions {
+                        mode: Some(SeqMode::Hybrid),
+                        seed_mode: sm,
+                        ..SearchOptions::default()
+                    },
+                    &aux,
+                );
+                let hits = ctx.search_one_query(&QueryRecord {
+                    id: "sense_cds_query".to_string(),
+                    ka: Some(30.0),
+                    raw_bytes: query_cds.clone(),
+                });
+                assert_eq!(hits.len(), 1, "Failed {label} with {sm:?}");
+                let h = &hits[0];
+                assert_eq!(h.target_id, label);
+                assert_eq!(h.strand, expected_strand);
+                assert_eq!(h.orf.internal_stops, 0, "Expected 0 stops after splicing {label}");
+                assert_ne!(h.tier, RescueTier::InternalStopRejected);
+                assert!(h.mdl_gain_nats > 80.0, "mdl={}", h.mdl_gain_nats);
+                assert!(h.orf.len_nt >= 300, "orf_len={}", h.orf.len_nt);
+                assert!(h.t_span[0] < h.t_span[1] && h.t_span[1] <= t_seq.len());
+                assert!(h.q_window[0] < h.q_window[1] && h.q_window[1] <= query_cds.len());
+            }
+        }
+
+        // Also verify intronless minus-strand genomic target in `SeqMode::Codon` succeeds with 0 stops
+        let mut intronless_genomic = make_random_nt(25_101, 61, [25, 25, 25, 25]);
+        intronless_genomic.extend_from_slice(&full_cds);
+        intronless_genomic.extend_from_slice(&make_random_nt(25_102, 73, [25, 25, 25, 25]));
+        let intronless_rc = reverse_complement_nt(&intronless_genomic);
+        let idx_cod = SquintIndex::build(
+            &[RawSeq {
+                id: "MINUS_INTRONLESS_GENOMIC".to_string(),
+                raw_bytes: intronless_rc,
+            }],
+            IndexOptions {
+                mode: SeqMode::Codon,
+                seed_mode: SeedMode::Both,
+                ..IndexOptions::default()
+            },
+        );
+        let aux = SearchAuxDbs::empty();
+        let ctx_cod = SearchContext::new(
+            &idx_cod,
+            SearchOptions {
+                mode: Some(SeqMode::Codon),
+                seed_mode: SeedMode::Aa6,
+                ..SearchOptions::default()
+            },
+            &aux,
+        );
+        let hits_cod = ctx_cod.search_one_query(&QueryRecord {
+            id: "sense_cds_q".to_string(),
+            ka: None,
+            raw_bytes: full_cds.clone(),
+        });
+        assert_eq!(hits_cod.len(), 1);
+        assert_eq!(hits_cod[0].strand, '-');
+        assert_eq!(hits_cod[0].orf.internal_stops, 0);
+        assert_eq!(hits_cod[0].orf.seq_nt.as_bytes(), full_cds.as_slice());
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 26 (v0.2.3): 6-Frame Protein x Nucleotide Search & Alphabet Mismatch Guard
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_v023_protein_target_x_nucleotide_query_6frame_and_mismatch_guard() {
+        let gc = GeneticCode::standard();
+        let cds = make_synthetic_cds(26_001, 140, false); // 420 bp = 140 aa
+        let aa_idx = translate_frame_aa(&cds, 0, &gc);
+        let prot_seq: Vec<u8> = aa_idx
+            .iter()
+            .map(|&a| crate::alphabet::AA_CHARS[a as usize])
+            .collect();
+        let mut decoy_prot = Vec::with_capacity(140);
+        let decoy_aa = translate_frame_aa(&make_synthetic_cds(26_002, 140, false), 0, &gc);
+        for &a in &decoy_aa {
+            decoy_prot.push(crate::alphabet::AA_CHARS[a as usize]);
+        }
+
+        let p_idx = SquintIndex::build(
+            &[
+                RawSeq {
+                    id: "TARGET_PROT".to_string(),
+                    raw_bytes: prot_seq,
+                },
+                RawSeq {
+                    id: "DECOY_PROT".to_string(),
+                    raw_bytes: decoy_prot,
+                },
+            ],
+            IndexOptions {
+                mode: SeqMode::Protein,
+                seed_mode: SeedMode::Aa6,
+                ..IndexOptions::default()
+            },
+        );
+        let aux = SearchAuxDbs::empty();
+
+        // Embed CDS in 5'/3' UTRs (100 bp each), test BOTH `+` and `-` strand and `U` RNA normalization
+        let mut nt_contig = make_random_nt(26_003, 100, [25, 25, 25, 25]);
+        nt_contig.extend_from_slice(&cds);
+        nt_contig.extend_from_slice(&make_random_nt(26_004, 100, [25, 25, 25, 25]));
+        let nt_rc = reverse_complement_nt(&nt_contig);
+        let rna_contig: Vec<u8> = nt_contig
+            .iter()
+            .map(|&b| if b == b'T' { b'U' } else { b })
+            .collect();
+
+        // Test StreamingFastaBatchReader retains U and * when is_protein=true
+        let fasta_in = format!(
+            ">rna_q\n{}\n>rc_q\n{}\n",
+            String::from_utf8_lossy(&rna_contig),
+            String::from_utf8_lossy(&nt_rc)
+        );
+        let mut sr = StreamingFastaBatchReader::new(Cursor::new(fasta_in.as_bytes()), 0.0, 0, true);
+        let parsed_qs = sr.next_batch(10).unwrap();
+        assert_eq!(parsed_qs.len(), 2);
+        assert!(parsed_qs[0].raw_bytes.contains(&b'U'));
+        assert!(is_nucleotide_query_bytes(&parsed_qs[0].raw_bytes));
+        assert!(is_nucleotide_query_bytes(&parsed_qs[1].raw_bytes));
+        // Short peptide < 45 aa containing only A/C/G/T must NOT be classified as nucleotide!
+        assert!(!is_nucleotide_query_bytes(b"ACGTACGTACGTACGT"));
+
+        for q_mode in [None, Some(SeqMode::Protein), Some(SeqMode::Hybrid)] {
+            let ctx = SearchContext::new(
+                &p_idx,
+                SearchOptions {
+                    mode: q_mode,
+                    ..SearchOptions::default()
+                },
+                &aux,
+            );
+            let h_plus = ctx.search_one_query(&parsed_qs[0]);
+            assert_eq!(h_plus.len(), 1, "Expected 1 hit on + RNA contig ({q_mode:?})");
+            assert_eq!(h_plus[0].target_id, "TARGET_PROT");
+            assert_eq!(h_plus[0].strand, '+');
+            assert_eq!(h_plus[0].q_window, [100, 520]);
+            assert_eq!(h_plus[0].t_span, [0, 140]);
+            assert_eq!(h_plus[0].orf.internal_stops, 0);
+            assert_eq!(h_plus[0].orf.seq_nt.as_bytes(), cds.as_slice());
+
+            let h_minus = ctx.search_one_query(&parsed_qs[1]);
+            assert_eq!(h_minus.len(), 1, "Expected 1 hit on - DNA contig ({q_mode:?})");
+            assert_eq!(h_minus[0].target_id, "TARGET_PROT");
+            assert_eq!(h_minus[0].strand, '-');
+            assert_eq!(h_minus[0].q_window, [100, 520]);
+            assert_eq!(h_minus[0].t_span, [0, 140]);
+            assert_eq!(h_minus[0].orf.internal_stops, 0);
+            assert_eq!(h_minus[0].orf.seq_nt.as_bytes(), cds.as_slice());
+        }
+
+        // Internal stop inside aligned span is accurately counted while still aligning cleanly!
+        let mut stop_cds = cds.clone();
+        stop_cds[3 * 70..3 * 70 + 3].copy_from_slice(b"TAA");
+        let ctx = SearchContext::new(&p_idx, SearchOptions::default(), &aux);
+        let h_stop = ctx.search_one_query(&QueryRecord {
+            id: "stop_nt".to_string(),
+            ka: None,
+            raw_bytes: stop_cds,
+        });
+        assert_eq!(h_stop.len(), 1);
+        assert_eq!(h_stop[0].orf.internal_stops, 1);
+
+        // Alphabet mismatch guard: protein queries against nucleotide index trigger explicit error in reader
+        let prot_fasta = ">prot_q\nMDEFGHIKLMNPQRSTVWYMDEFGHIKLMNPQRSTVWY\n";
+        let mut bad_reader =
+            StreamingFastaBatchReader::new(Cursor::new(prot_fasta.as_bytes()), 0.0, 0, false)
+                .with_prot_mismatch_guard(true);
+        let err = bad_reader.next_batch(10).unwrap_err();
+        assert!(err.contains("Alphabet mismatch"), "got: {err}");
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 27 (v0.2.3): `.fa.gz` & Symlinked `.fa.zst` Streaming + `read_fasta_text_auto`
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_v023_gzip_and_symlinked_zstd_streaming() {
+        let tmp_dir = std::env::temp_dir().join(format!("squint_v023_comp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cds = make_synthetic_cds(27_001, 100, true);
+        let fa_text = format!(">G1\n{}\n", String::from_utf8_lossy(&cds));
+        let plain_fa = tmp_dir.join("seqs.fa");
+        fs::write(&plain_fa, &fa_text).unwrap();
+
+        // Write .fa.gz via gzip
+        let gz_fa = tmp_dir.join("seqs.fa.gz");
+        let gz_out = std::process::Command::new("gzip")
+            .args(["-c", plain_fa.to_str().unwrap()])
+            .output()
+            .expect("gzip must be available");
+        assert!(gz_out.status.success());
+        fs::write(&gz_fa, &gz_out.stdout).unwrap();
+
+        // Write .fa.zst via zstd and create a symlink!
+        let zst_fa = tmp_dir.join("seqs.fa.zst");
+        let zst_status = std::process::Command::new("zstd")
+            .args(["-q", "-f", plain_fa.to_str().unwrap(), "-o", zst_fa.to_str().unwrap()])
+            .status()
+            .expect("zstd must be available");
+        assert!(zst_status.success());
+        let sym_zst = tmp_dir.join("symlink_seqs.fa.zst");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&zst_fa, &sym_zst).unwrap();
+        #[cfg(not(unix))]
+        fs::copy(&zst_fa, &sym_zst).unwrap();
+
+        // Magic-byte detection even with non-standard extension
+        let magic_gz = tmp_dir.join("seqs.dat");
+        fs::copy(&gz_fa, &magic_gz).unwrap();
+
+        for p in [&gz_fa, &sym_zst, &magic_gz] {
+            let txt = read_fasta_text_auto(p).unwrap();
+            assert_eq!(txt, fa_text);
+
+            let loaded = load_targets_from_path(p, HdbTargetPolicy::Auto).unwrap();
+            assert_eq!(loaded.len(), 1);
+            assert_eq!(loaded[0].id, "G1");
+            assert_eq!(loaded[0].raw_bytes, cds);
+
+            let (reader, mut child_opt) = open_fasta_stream_reader(p.to_str().unwrap()).unwrap();
+            let mut sr = StreamingFastaBatchReader::new(reader, 0.0, 0, false);
+            let recs = sr.next_batch(10).unwrap();
+            if let Some(ref mut c) = child_opt {
+                let _ = c.wait();
+            }
+            assert_eq!(recs.len(), 1);
+            assert_eq!(recs[0].raw_bytes, cds);
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 28 (v0.2.3): `--mito-tga-trp` Alignment Parity & `--noncoding` / `--max-occ`
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_v023_mito_tga_trp_alignment_and_noncoding_max_occ() {
+        use crate::multiseq::analyze_unaligned_cohort_with_code;
+
+        // 1. Mitochondrial TGA=Trp explicit code override in alignment even with single rare TGA
+        let mut s1 = make_synthetic_cds(28_001, 150, true);
+        let mut s2 = s1.clone();
+        // Single internal TGA (0.67% < 0.8% auto-detect threshold -> requires explicit override!)
+        s1[3 * 30..3 * 30 + 3].copy_from_slice(b"TGA");
+        s2[3 * 30..3 * 30 + 3].copy_from_slice(b"TGA");
+        let raws = vec![
+            RawSeq {
+                id: "sp1".to_string(),
+                raw_bytes: s1,
+            },
+            RawSeq {
+                id: "sp2".to_string(),
+                raw_bytes: s2,
+            },
+        ];
+        let ledger = analyze_unaligned_cohort_with_code(
+            &raws,
+            Some(SeqMode::Codon),
+            Some(GeneticCode::mitochondrial_tga_trp()),
+        );
+        assert!(ledger.mito_tga_trp);
+        assert_eq!(ledger.components.len(), 1);
+        assert!(ledger.components[0].frameshifts_repaired.is_empty());
+
+        // 2. `--allow-missing-ka` retains queries without `ka=` even when `min_ka > 0.0`
+        let cds = make_synthetic_cds(28_002, 100, true);
+        let fa = format!(
+            ">no_ka_q\n{0}\n>low_ka_q ka=2.0\n{0}\n>high_ka_q ka=20.0\n{0}\n",
+            String::from_utf8_lossy(&cds)
+        );
+        let q_allow = parse_queries_from_fasta_str_opts(&fa, 5.0, 0, false, true);
+        assert_eq!(q_allow.len(), 2);
+        assert_eq!(q_allow[0].id, "no_ka_q");
+        assert_eq!(q_allow[1].id, "high_ka_q");
+
+        let mut sr = StreamingFastaBatchReader::new(Cursor::new(fa.as_bytes()), 5.0, 0, false)
+            .with_allow_missing_ka(true);
+        let b_allow = sr.next_batch(10).unwrap();
+        assert_eq!(b_allow.len(), 2);
+
+        // 3. `--max-occ unlimited` / `unbounded_max_occ = true` disables the 50-occurrence clamp
+        let mut rep_targets = Vec::new();
+        for i in 0..60 {
+            rep_targets.push(RawSeq {
+                id: format!("ZNF_{i}"),
+                raw_bytes: cds.clone(),
+            });
+        }
+        let idx_clamped = SquintIndex::build(&rep_targets, IndexOptions::default());
+        assert_eq!(idx_clamped.opts.max_occ, 50);
+        assert!(idx_clamped.nt_table.keys.is_empty()); // all 60-copy seeds pruned by max_occ=50
+
+        let idx_unbounded = SquintIndex::build(
+            &rep_targets,
+            IndexOptions {
+                unbounded_max_occ: true,
+                ..IndexOptions::default()
+            },
+        );
+        assert_eq!(idx_unbounded.opts.max_occ, 0);
+        assert!(!idx_unbounded.nt_table.keys.is_empty());
+        assert_eq!(idx_unbounded.nt_table.postings.len() % 60, 0);
+
+        // 4. CLI `--noncoding` and `--max-occ unlimited` smoke test via temp files
+        let tmp_dir = std::env::temp_dir().join(format!("squint_v023_cli_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let nc_seq = make_random_nt(28_003, 200, [25, 25, 25, 25]);
+        let tgt_p = tmp_dir.join("nc_tgt.fa");
+        let qry_p = tmp_dir.join("nc_qry.fa");
+        let out_p = tmp_dir.join("hits.tsv");
+        fs::write(&tgt_p, format!(">NC1\n{}\n", String::from_utf8_lossy(&nc_seq))).unwrap();
+        fs::write(&qry_p, format!(">Q_NO_KA\n{}\n", String::from_utf8_lossy(&nc_seq))).unwrap();
+        run_cli_search(&[
+            tgt_p.to_str().unwrap().to_string(),
+            qry_p.to_str().unwrap().to_string(),
+            "--noncoding".to_string(),
+            "--min-ka".to_string(),
+            "5.0".to_string(),
+            "--max-occ".to_string(),
+            "unlimited".to_string(),
+            "-o".to_string(),
+            out_p.to_str().unwrap().to_string(),
+        ])
+        .unwrap();
+        let tsv_out = fs::read_to_string(&out_p).unwrap();
+        assert!(tsv_out.contains("Q_NO_KA\t200\tNA\t+\tNC1"));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 29 (v0.2.3): SEG Multi-Class Entropy Masking, NT Repeat Guard & Murphy-10 `.sqi` Compat
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_v023_seg_entropy_nt_repeat_guard_and_murphy10_sqi() {
+        // 1. 2-class Ala/Gly repeat must be rejected by SEG multi-class entropy filter
+        // A -> SEED8 0, G -> SEED8 7 (alternating 2-class repeat of length 30)
+        let mut ag_aa = Vec::new();
+        for i in 0..30 {
+            ag_aa.push(if i % 2 == 0 { 0u8 } else { 5u8 }); // A=0, G=5
+        }
+        let mut mins_ag = Vec::new();
+        extract_biophys_minimizers_from_aa(&ag_aa, 10, 5, &mut mins_ag);
+        assert!(
+            mins_ag.is_empty(),
+            "Expected 2-class Ala/Gly repeat to be rejected, got {}",
+            mins_ag.len()
+        );
+        let mut mins_ag_m10 = Vec::new();
+        extract_aa_minimizers_from_aa(&ag_aa, 8, 4, AaAlphabet::Murphy10, &mut mins_ag_m10);
+        assert!(
+            mins_ag_m10.is_empty(),
+            "Expected 2-class Ala/Gly repeat to be rejected under Murphy10"
+        );
+
+        // 2. (CACACTG)n tandem repeat in 6-frame nucleotide -> rejected by 3-bit / 4-bit SEG
+        let mut rep7 = Vec::new();
+        for _ in 0..24 {
+            rep7.extend_from_slice(b"CACACTG");
+        }
+        let lut8 = build_triplet64_to_aa_seed(&GeneticCode::standard(), AaAlphabet::Biophys8);
+        let mut mins_rep7 = Vec::new();
+        extract_3frame_aa_minimizers_nt(&rep7, &lut8, 8, 4, AaAlphabet::Biophys8, &mut mins_rep7);
+        assert!(
+            mins_rep7.is_empty(),
+            "Expected (CACACTG)n tandem repeat to yield 0 AA seeds, got {}",
+            mins_rep7.len()
+        );
+
+        // 3. NT homopolymer & ABAB dinucleotide repeat guard for k >= 12
+        let mut homo = vec![b'A'; 60];
+        homo[10] = b'C';
+        let mut mins_homo = Vec::new();
+        extract_nt_minimizers(&homo, 15, 5, &mut mins_homo);
+        assert!(mins_homo.is_empty(), "Expected >=85% homopolymer to yield 0 seeds");
+
+        let abab: Vec<u8> = (0..60).map(|i| if i % 2 == 0 { b'C' } else { b'A' }).collect();
+        let mut mins_abab = Vec::new();
+        extract_nt_minimizers(&abab, 15, 5, &mut mins_abab);
+        assert!(mins_abab.is_empty(), "Expected ABAB dinucleotide repeat to yield 0 seeds");
+
+        // 4. Murphy-10 `.sqi` serialization roundtrip + v0.2.2 `.sqi` backward compatibility
+        let gc = GeneticCode::standard();
+        let cds = make_synthetic_cds(29_001, 120, true);
+        let prot: Vec<u8> = translate_frame_aa(&cds, 0, &gc)
+            .into_iter()
+            .filter(|&a| a < 20)
+            .map(|a| crate::alphabet::AA_CHARS[a as usize])
+            .collect();
+        let idx_m10 = SquintIndex::build(
+            &[RawSeq {
+                id: "M10_PROT".to_string(),
+                raw_bytes: prot.clone(),
+            }],
+            IndexOptions {
+                mode: SeqMode::Protein,
+                seed_mode: SeedMode::Aa6,
+                aa_k: 8,
+                aa_w: 4,
+                aa_alphabet: AaAlphabet::Murphy10,
+                ..IndexOptions::default()
+            },
+        );
+        let sqi_bytes = idx_m10.to_bytes();
+        // Verify bit 7 (0x80) is set on seed_mode byte (offset 9 after 8-byte magic + 1-byte mode)
+        assert_ne!(sqi_bytes[9] & 0x80, 0);
+        let reloaded_m10 = SquintIndex::from_bytes(&sqi_bytes).unwrap();
+        assert_eq!(reloaded_m10.opts.aa_alphabet, AaAlphabet::Murphy10);
+        assert_eq!(reloaded_m10.opts.aa_k, 8);
+        assert_eq!(reloaded_m10.opts.aa_w, 4);
+
+        let aux = SearchAuxDbs::empty();
+        let ctx_m10 = SearchContext::new(&reloaded_m10, SearchOptions::default(), &aux);
+        let hits_m10 = ctx_m10.search_one_query(&QueryRecord {
+            id: "q_m10".to_string(),
+            ka: None,
+            raw_bytes: prot,
+        });
+        assert_eq!(hits_m10.len(), 1);
+        assert_eq!(hits_m10[0].target_id, "M10_PROT");
+
+        // Backward-compatibility check with v0.2.2 `.sqi` (seed_mode byte has bit 7 = 0, t_par = 0)
+        let idx_v022 = SquintIndex::build(
+            &[RawSeq {
+                id: "V022_CDS".to_string(),
+                raw_bytes: cds.clone(),
+            }],
+            IndexOptions::default(),
+        );
+        let mut v022_bytes = idx_v022.to_bytes();
+        assert_eq!(v022_bytes[9] & 0x80, 0);
+        v022_bytes[9] &= 0x7f;
+        let reloaded_v022 = SquintIndex::from_bytes(&v022_bytes).unwrap();
+        assert_eq!(reloaded_v022.opts.aa_alphabet, AaAlphabet::Biophys8);
+        assert!(!reloaded_v022.has_rev_aa_seeds());
+        let ctx_v022 = SearchContext::new(&reloaded_v022, SearchOptions::default(), &aux);
+        let h_v022 = ctx_v022.search_one_query(&QueryRecord {
+            id: "q_v022".to_string(),
+            ka: Some(15.0),
+            raw_bytes: reverse_complement_nt(&cds),
+        });
+        assert_eq!(h_v022.len(), 1);
+        assert_eq!(h_v022[0].strand, '-');
+        assert_eq!(h_v022[0].orf.seq_nt.as_bytes(), cds.as_slice());
     }
 }

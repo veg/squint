@@ -18,6 +18,14 @@ All scoring uses SQUINT's first-principles Markov kernels (`Codon`, `Hybrid`, `P
 4. **Stage 2 Phase B — Sole-Winner Posterior Extraction, Self-Anchor, Splicing & Adjudication:**
    - Computes forward–backward posteriors only for surviving winning hits (`>= min_mdl`), trims flanking UTRs / introns cleanly into in-frame coding ORFs, checks internal stop codons, audits self-anchor agreement (`--self-anchor` or `--splice-targets`) and optional contamination (`--contam-db`), splices rescued sequence into defective N-gap targets (`--out-patched`), and adjudicates frameshift loci (`--adjudicate-frameshifts`) or hypervariable horizon bubbles (`--adjudicate-bubbles`).
 
+## What's New in v0.2.3
+
+- **Symmetric minus-strand 6-frame non-CDS target indexing & 5'→3' genomic-target splicing:** Non-Frame-0 CDS targets index both `+` (`parity = 0`) and `revcomp` (`parity = 1`) 3-frame protein/biophysical seeds, flipping hit coordinates/strands symmetrically and orienting genomic target slices to 5'→3' coding sense so `Hybrid` mode splices `GT..AG` introns without minus-strand `InternalStopRejected` failures.
+- **Native 6-frame `Protein Targets × Nucleotide Queries` (`tblastn`) & alphabet-mismatch guard:** `Protein` indexes auto-detect nucleotide queries (`>= 88%` `A/C/G/T/U/N`, `len >= 45`) via 3-frame reduced-alphabet Stage 1 and dominant-frame Stage 2 (`* -> X` for alignment, exact `internal_stops` counted); feeding protein queries to nucleotide indexes emits an explicit warning/guard instead of returning `0` silent hits.
+- **Transparent `.gz`/`.zst` symlink-safe streaming & CLI flag parity:** Magic-byte and extension auto-decompression (`gzip -dfc` / `zstd -dfc -q`) is wired across `squint`, `squint index`, `squint search`, and `squint fingerprint`; adds `--mito-tga-trp` on top-level `squint`, `--noncoding` / `--allow-missing-ka` (with missing-`ka` warning), and `--k`, `--w`, `--aa-k`, `--aa-w`, `--max-occ <N|auto|unlimited>`, and `--no-max-occ` parity across both `index` and `search`.
+- **`SEG` multi-class masking, nucleotide tandem-repeat guards & `--murphy10`:** Enforces `>= 3` distinct classes and Shannon entropy floors (`H >= 1.25` / `1.45` bits), adds homopolymer and period-`2..8` tandem-repeat guards (`is_nt_tandem_repeat_16`), and adds `--aa-alphabet biophys8|murphy10` / `--murphy10` (defaulting `aa_k = 8, aa_w = 4`, bit-`7` `.sqi` compatible).
+- **Streamed chunked `.sqi` indexing (`~3.5×` lower peak RAM):** Builds `nt_table` then `aa_table` sequentially in `262,144`-target chunks and streams `.sqi` writes directly without duplicating full FASTA input strings, preserving 100% compatibility with `v0.2.2` `.sqi` indexes.
+
 ---
 
 ## CLI Reference
@@ -27,11 +35,12 @@ All scoring uses SQUINT's first-principles Markov kernels (`Codon`, `Hybrid`, `P
 Build a reusable binary `.sqi` index from target sequences (`.fa`, `.hnex`, `.hdb`, or an `.hdb` manifest file).
 
 ```text
-squint index <targets.fa|hdb_manifest.txt> -o <db.sqi> \
+squint index <targets.fa|targets.fa.gz|targets.fa.zst|hdb_manifest.txt> -o <db.sqi> \
   [--mode codon|protein|dna|hybrid] \
   [--seed-mode nt|aa6|both] \
+  [--aa-alphabet biophys8|murphy10] [--murphy10] \
   [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] \
-  [--max-occ 0] \
+  [--max-occ <N|auto|unlimited>] [--no-max-occ] \
   [--hdb-target auto|ancestral|representative] \
   [--mito-tga-trp] [-T threads]
 ```
@@ -40,10 +49,11 @@ squint index <targets.fa|hdb_manifest.txt> -o <db.sqi> \
 | :--- | :---: | :--- |
 | `-o, --output <db.sqi>` | *required* | Output binary `.sqi` search index path. |
 | `--mode` | `hybrid` | Target alignment mode (`codon`, `protein`, `dna`, `hybrid`; auto-switches to `protein` if input targets are amino-acid). |
-| `--seed-mode` | `both` | Indexed seed alphabet: `nt`, `aa6`, or `both` (dual nucleotide + 6-class biophysical seeds). |
+| `--seed-mode` | `both` | Indexed seed alphabet: `nt`, `aa6`, or `both` (dual nucleotide + reduced-alphabet biophysical seeds). |
+| `--aa-alphabet` / `--murphy10` | `biophys8` | Reduced amino-acid seeding alphabet (`biophys8` or `murphy10`; `--murphy10` sets `--aa-alphabet murphy10` and defaults `aa_k = 8, aa_w = 4`). |
 | `--k`, `--w` | `15`, `10` | Nucleotide minimizer k-mer length (`1..=31`) and window size (`>= 1`). |
-| `--aa-k`, `--aa-w` | `10`, `5` | 6-class biophysical (`aa6`) minimizer k-mer length (`1..=25`) and window size (`>= 1`). |
-| `--max-occ <n>` | `0` | Prune over-abundant minimizers occurring $> n$ times across targets (`0` = keep all). |
+| `--aa-k`, `--aa-w` | `10`, `5` (`8`, `4` for `murphy10`) | Reduced-alphabet minimizer k-mer length (`1..=25`) and window size (`>= 1`). |
+| `--max-occ <N\|auto\|unlimited>` / `--no-max-occ` | `auto` | Prune over-abundant minimizers occurring $> n$ times across targets (`unlimited` / `--no-max-occ` disables the occurrence clamp; warns if paired with `--aa-k <= 6` on `>= 500` targets). |
 | `--hdb-target` | `auto` | Representative selection policy when indexing `.hdb`/`.hnex` archives or manifests (`auto`, `ancestral`, `representative`). |
 | `--mito-tga-trp` | `false` | Use vertebrate mitochondrial genetic code (`TGA` = Trp). |
 | `-T, --threads <n>` | Rayon default | Number of indexing worker threads (`>= 1`). |
@@ -55,11 +65,15 @@ squint index <targets.fa|hdb_manifest.txt> -o <db.sqi> \
 Stream nucleotide or protein queries (file path or `-` for `stdin`) against a `.sqi` index, target FASTA, or `.hdb` manifest.
 
 ```text
-squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> \
+squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|queries.fa.zst|-> \
   [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] \
   [--mode auto|codon|protein|dna|hybrid] \
   [--seed-mode auto|nt|aa6|both] \
+  [--aa-alphabet biophys8|murphy10] [--murphy10] \
+  [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] \
+  [--max-occ <N|auto|unlimited>] [--no-max-occ] \
   [--strand both|plus|minus] \
+  [--noncoding] [--allow-missing-ka] \
   [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] \
   [--min-mdl 10.0] [--min-margin 10.0] \
   [--max-candidates 4] [--top-k 1] [--flank-bp 180] \
@@ -80,7 +94,12 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> \
 | `--extract-orf <path>` | `none` | Write extracted non-empty query ORFs as FASTA with hit metadata in headers. |
 | `--mode` | `auto` | Search transducer mode (`auto` inherits index/target mode: `codon`, `protein`, `dna`, `hybrid`). |
 | `--seed-mode` | `auto` | Seed strategy (`auto` uses `both` if indexed with `nt` + `aa6`, else `nt`, `aa6`, `both`). |
+| `--aa-alphabet` / `--murphy10` | `biophys8` | Reduced amino-acid seeding alphabet when building on-the-fly indexes (`murphy10` defaults `aa_k = 8, aa_w = 4`). |
+| `--k`, `--w`, `--aa-k`, `--aa-w` | `15`, `10`, `10`, `5` | Minimizer k-mer and window overrides when searching raw FASTA/archive targets on the fly. |
+| `--max-occ <N\|auto\|unlimited>` / `--no-max-occ` | `auto` | Occurrence clamp parity matching `squint index`. |
 | `--strand` | `both` | Query strands to search (`both`, `plus`, `minus`). |
+| `--noncoding` | `false` | Non-coding preset: defaults `--mode dna`, `--seed-mode nt`, and `--allow-missing-ka` unless explicitly overridden. |
+| `--allow-missing-ka` | `false` | Retain query contigs lacking `ka:f:` / `\|ka=` tags even when `--min-ka > 0.0`. |
 | `--min-ka <float>` | `0.0` | Filter out contigs whose parsed Logan `ka:f:` / `\|ka=` value is below threshold (or missing when $> 0$). |
 | `--min-len <usize>` | `0` | Filter out contigs shorter than `<usize>` sanitized bases/residues during streaming. |
 | `--relative-ka-frac <float>` | `0.0` | Downgrade Tier 1B `rescued_guide_only` hits with `ka < frac * median_run_ka` to `low_expression_rejected` (`Gate 5`). |
@@ -119,7 +138,7 @@ Fast sample-QC & contamination screening (`Gate 1`) combining a pan-order sentin
 squint fingerprint \
   --db <pan_order_sentinels.sqi|fa> \
   [--target-sentinels <target_intact_cds.fa>] \
-  --query <reads.fa|reads.fa.zst|-> \
+  --query <reads.fa|reads.fa.gz|reads.fa.zst|-> \
   --expected-species <TARGET_ASM> \
   --expected-order <TARGET_ORDER> \
   [--taxonomy <asm_to_order.tsv>] \

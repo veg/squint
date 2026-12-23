@@ -44,7 +44,7 @@ SQUINT replaces ad-hoc heuristic scores and empirical lookup matrices with exact
 ## Build & Installation
 
 ### Requirements
-- **Rust** `1.75+` (`cargo`, `rustc`)
+- **Rust** `1.97+` (`cargo`, `rustc`)
 - **System SQLite3 shared library** (`libsqlite3` — pre-installed on macOS; `libsqlite3-dev` on Debian/Ubuntu or `sqlite-devel` on RHEL/Fedora)
 
 SQUINT has minimal external Rust dependencies (`serde`, `serde_json`, `rayon`) and binds directly to the platform `libsqlite3` via C FFI for `.hdb` archive I/O.

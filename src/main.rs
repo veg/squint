@@ -9,14 +9,14 @@ use std::path::Path;
 use std::process;
 use std::time::Instant;
 
-use squint::alphabet::{parse_sequences_str, SeqMode};
+use squint::alphabet::{parse_sequences_str, GeneticCode, SeqMode};
 use squint::ancestors::{
     reconstruct_ancestors, write_ancestors_fasta_str, write_ancestors_profiles_tsv_str,
     AncestorsOptions,
 };
 use squint::evaluate_against_reference_msa;
-use squint::multiseq::analyze_unaligned_cohort;
-use squint::search::{run_cli_fingerprint, run_cli_index, run_cli_search};
+use squint::multiseq::analyze_unaligned_cohort_with_code;
+use squint::search::{read_fasta_text_auto, run_cli_fingerprint, run_cli_index, run_cli_search};
 use squint::storage::{
     inspect_archive_summary, is_hdb_file, read_archive_auto, subset_archive, subset_hdb_file,
     write_flat_fasta_file, write_hdb_file, write_hnex_file, HierarchicalArchive, SubsetSpec,
@@ -24,16 +24,17 @@ use squint::storage::{
 
 fn print_usage() {
     eprintln!(
-        "SQUINT v0.2.2 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
+        "SQUINT v0.2.3 — Scale-Quotiented Unaligned-Interval Network Transducer\n\
          Usage:\n  \
-           squint <input.fa|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]\n  \
-           squint index       <targets.fa|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ 0] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]\n  \
-           squint search      <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--strand both|plus|minus] [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]\n  \
-           squint fingerprint --db <sentinels.sqi|fa> [--target-sentinels <target.fa>] --query <reads.fa|reads.fa.zst|-> --expected-species <ASM> --expected-order <ORDER> [--taxonomy <asm_to_order.tsv>] [-o run_qc.json] [-T threads]\n  \
+           squint <input.fa|input.fa.gz|input.fa.zst|input.nex> [-o out.fa|out.hnex|out.hdb] [--hnex out.hnex] [--hdb out.hdb] [-j ledger.json] [--mode auto|codon|protein|dna|hybrid] [--mito-tga-trp] [--ancestors] [--anc-fasta out.anc.fa] [--anc-profiles out.tsv] [--anc-json out.anc.json] [--tree fixed.nwk] [-T threads] [--eval-ref]\n  \
+           squint index       <targets.fa|targets.fa.gz|targets.fa.zst|hdb_manifest.txt> -o <db.sqi> [--mode codon|protein|dna|hybrid] [--seed-mode nt|aa6|both] [--aa-alphabet biophys8|murphy10] [--murphy10] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ <N|auto|unlimited>] [--no-max-occ] [--hdb-target auto|ancestral|representative] [--mito-tga-trp] [-T threads]\n  \
+           squint search      <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|queries.fa.zst|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--aa-alphabet biophys8|murphy10] [--murphy10] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ <N|auto|unlimited>] [--no-max-occ] [--strand both|plus|minus] [--noncoding] [--allow-missing-ka] [--min-ka 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]\n  \
+           squint fingerprint --db <sentinels.sqi|fa> [--target-sentinels <target.fa>] --query <reads.fa|reads.fa.gz|reads.fa.zst|-> --expected-species <ASM> --expected-order <ORDER> [--taxonomy <asm_to_order.tsv>] [-o run_qc.json] [-T threads]\n  \
            squint ancestors   <in.hdb|in.hnex> [-o out.anc.fa] [--profiles out.tsv] [-j out.anc.json] [--tree fixed.nwk] [--component id] [--scale all|global-core] [-T threads]\n  \
            squint convert     <in.hnex|in.hdb> -o <out.hdb|out.hnex|out.fa>\n  \
            squint subset      <in.hdb|in.hnex> -o <out.hnex|out.hdb|out.fa> [--component id] [--clade node] [--taxa id1,id2] [--region seq:start-end] [--scale all|global-core]\n  \
-           squint inspect     <in.hdb|in.hnex>\n"
+           squint inspect     <in.hdb|in.hnex>\n  \
+           squint --version | -V\n"
     );
 }
 
@@ -404,6 +405,10 @@ pub(super) fn run_main() {
     }
 
     match args[1].as_str() {
+        "-V" | "--version" => {
+            println!("squint {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
         "index" => {
             if let Err(e) = run_cli_index(&args[2..]) {
                 eprintln!("[squint index error] {e}");
@@ -455,6 +460,7 @@ pub(super) fn run_main() {
     let mut anc_json_path: Option<String> = None;
     let mut fixed_tree_path: Option<String> = None;
     let mut mode_opt: Option<SeqMode> = None;
+    let mut mito_tga_trp = false;
     let mut threads: Option<usize> = None;
     let mut eval_ref = false;
 
@@ -462,6 +468,10 @@ pub(super) fn run_main() {
     while i < args.len() {
         let flag = args[i].as_str();
         match flag {
+            "-V" | "--version" => {
+                println!("squint {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "-h" | "--help" => {
                 print_usage();
                 return;
@@ -514,6 +524,9 @@ pub(super) fn run_main() {
                 let t = require_flag_val(&args, &mut i, flag);
                 threads = Some(parse_threads_arg(t, flag));
             }
+            "--mito-tga-trp" => {
+                mito_tga_trp = true;
+            }
             "--eval-ref" => {
                 eval_ref = true;
             }
@@ -540,7 +553,7 @@ pub(super) fn run_main() {
             .build_global();
     }
 
-    let content = match fs::read_to_string(&in_path) {
+    let content = match read_fasta_text_auto(Path::new(&in_path)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Failed to read '{}': {}", in_path, e);
@@ -557,7 +570,8 @@ pub(super) fn run_main() {
         process::exit(1);
     }
 
-    let ledger = analyze_unaligned_cohort(&raw_seqs, mode_opt);
+    let gc_override = mito_tga_trp.then(GeneticCode::mitochondrial_tga_trp);
+    let ledger = analyze_unaligned_cohort_with_code(&raw_seqs, mode_opt, gc_override);
     drop(raw_seqs);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 

@@ -18,6 +18,12 @@ All scoring uses SQUINT's first-principles Markov kernels (`Codon`, `Hybrid`, `P
 4. **Stage 2 Phase B — Sole-Winner Posterior Extraction, Self-Anchor, Splicing & Adjudication:**
    - Computes forward–backward posteriors only for surviving winning hits (`>= min_mdl`), trims flanking UTRs / introns cleanly into in-frame coding ORFs, checks internal stop codons, audits self-anchor agreement (`--self-anchor` or `--splice-targets`) and optional contamination (`--contam-db`), splices rescued sequence into defective N-gap targets (`--out-patched`), and adjudicates frameshift loci (`--adjudicate-frameshifts`) or hypervariable horizon bubbles (`--adjudicate-bubbles`).
 
+## What's New in v0.2.4
+
+- **Multi-contig / multi-run `ln(1 + ka)` codon-consensus polishing (`--polish-consensus`, `--consensus-group-by-run`, `--consensus-per-contig`):** Replaces winner-take-all `N`-gap splicing with run-grouped complete-codon `ln(1 + ka)` voting across all qualifying contigs overlapping originally-`'N'` coordinates (including high-depth partial overlaps marked `SKIPPED_NO_GAIN`), while strictly enforcing **Hard Invariant 1** (immutable native host DNA bases never overwritten) and **Hard Invariant 2** (complete 3-nt sense-codon voting prevents synthetic stop creation). Supports intra-run high-`ka` override (`>= 3x`, `>= 25.0`, scaffold `< 15.0`) and variable-length internal `N`-run bridge voting (`SLX1B` `+6 nt` isoform consensus).
+- **Tier-aware unanchored abundance gating (`--min-ka-unanchored <float>`):** Downgrades unanchored `rescued_guide_only` hits below threshold to `low_expression_rejected` while preserving self-anchored (`rescued_anchored`) rescues.
+- **Per-codon support RLE diagnostics (`--out-support-jsonl <path>`):** Emits `ConsensusSupportRecord` JSONL (`n_corroborating_contigs`, `n_corroborating_runs`, `multi_group_covered_nt`, `multi_run_frac`, `n_polished_nt`, `mean_rescued_ka`, `support_rle` using `N/U/1/2/M` codes).
+
 ## What's New in v0.2.3
 
 - **Symmetric minus-strand 6-frame non-CDS target indexing & 5'→3' genomic-target splicing:** Non-Frame-0 CDS targets index both `+` (`parity = 0`) and `revcomp` (`parity = 1`) 3-frame protein/biophysical seeds, flipping hit coordinates/strands symmetrically and orienting genomic target slices to 5'→3' coding sense so `Hybrid` mode splices `GT..AG` introns without minus-strand `InternalStopRejected` failures.
@@ -81,7 +87,7 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|que
   [--contam-db contam.fa] [--allow-contam-species csv] \
   [--clade-presence-tsv tsv] [--clade-presence-min N] \
   [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] \
-  [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal]] \
+  [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal] [--polish-consensus] [--consensus-group-by-run|--consensus-per-contig] [--out-support-jsonl support.jsonl]] \
   [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] \
   [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] \
   [--mito-tga-trp] [-T threads] [--batch-size 2048]
@@ -101,6 +107,7 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|que
 | `--noncoding` | `false` | Non-coding preset: defaults `--mode dna`, `--seed-mode nt`, and `--allow-missing-ka` unless explicitly overridden. |
 | `--allow-missing-ka` | `false` | Retain query contigs lacking `ka:f:` / `\|ka=` tags even when `--min-ka > 0.0`. |
 | `--min-ka <float>` | `0.0` | Filter out contigs whose parsed Logan `ka:f:` / `\|ka=` value is below threshold (or missing when $> 0$). |
+| `--min-ka-unanchored <float>` | `0.0` | When $> 0$, downgrade unanchored `rescued_guide_only` hits with `ka < threshold` to `low_expression_rejected` while preserving `rescued_anchored` hits. |
 | `--min-len <usize>` | `0` | Filter out contigs shorter than `<usize>` sanitized bases/residues during streaming. |
 | `--relative-ka-frac <float>` | `0.0` | Downgrade Tier 1B `rescued_guide_only` hits with `ka < frac * median_run_ka` to `low_expression_rejected` (`Gate 5`). |
 | `--min-mdl <float>` | `10.0` | Minimum positive compression gain $\Delta L$ (nats) required to emit a hit. |
@@ -120,6 +127,9 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|que
 | `--out-patched <fa>` | `none` | Write patched FASTA preserving input target order and enforcing `len % 3 == 0`, strict non-`N` gain, and non-increasing internal stops. |
 | `--merge-all-contigs` | `false` | Opt in to tiling multiple non-conflicting contigs across residual `N`-gaps on the same gene instead of single-best non-chimeric patching. |
 | `--allow-one-sided-internal` | `false` | Opt in to hardened Pass-2 one-sided partial internal `N`-gap fills (`>= 36` non-`N` flank bases at `>= 98%` id, no competing diagonal within `+-300 bp`, non-repetitive 6-mer complexity & tandem periodicity checks). Disabled by default (`v0.2.1`) to eliminate tandem-repeat drift. |
+| `--polish-consensus` | `false` | Enable multi-contig/multi-run `ln(1 + ka)` codon-consensus polishing and variable-length span voting during `--splice-targets` patching (`v0.2.4`). |
+| `--consensus-group-by-run` / `--consensus-per-contig` | `group-by-run` | Group consensus votes by run accession prefix (`SRR12345_678 -> SRR12345`, max-`ka` per run per codon) or vote independently per contig (`--consensus-per-contig`). |
+| `--out-support-jsonl <jsonl>` | `none` | Output JSONL of `ConsensusSupportRecord` diagnostics (`n_corroborating_contigs`, `n_corroborating_runs`, `n_polished_nt`, `mean_rescued_ka`, `support_rle`). |
 | `--adjudicate-bubbles <jsonl>` | `none` | Input JSONL of `HorizonBubbleSpec` loci to adjudicate against hitting ORFs. |
 | `--out-bubbles <jsonl>` | `none` | Output JSONL of `HorizonBubbleAdjudication` records. |
 | `--adjudicate-frameshifts <jsonl>` | `none` | Input JSONL of `FrameshiftLocusSpec` coordinates to adjudicate against `--self-anchor` and expressed query ORFs. |

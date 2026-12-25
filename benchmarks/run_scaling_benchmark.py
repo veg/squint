@@ -47,6 +47,22 @@ IQTREE2 = shutil.which("iqtree2") or os.environ.get("IQTREE2_BIN", "iqtree2")
 MAFFT = shutil.which("mafft") or os.environ.get("MAFFT_BIN", "mafft")
 MUSCLE = shutil.which("muscle") or os.environ.get("MUSCLE_BIN", "muscle")
 CLUSTALO = shutil.which("clustalo") or os.environ.get("CLUSTALO_BIN", "clustalo")
+BENCH_THREADS = max(1, int(os.environ.get("SQUINT_BENCH_THREADS", str(os.cpu_count() or 4))))
+_MUSCLE_IS_V5: bool | None = None
+
+
+def _muscle_cmd(in_fa: pathlib.Path, out_fa: pathlib.Path) -> list[str]:
+    global _MUSCLE_IS_V5
+    if _MUSCLE_IS_V5 is None:
+        try:
+            ver = subprocess.run([MUSCLE, "-version"], capture_output=True, text=True)
+            txt = (ver.stdout + ver.stderr).lower()
+            _MUSCLE_IS_V5 = ("muscle 5" in txt) or ("muscle v5" in txt)
+        except OSError:
+            _MUSCLE_IS_V5 = False
+    if _MUSCLE_IS_V5:
+        return [MUSCLE, "-align", str(in_fa), "-output", str(out_fa), "-threads", str(BENCH_THREADS)]
+    return [MUSCLE, "-in", str(in_fa), "-out", str(out_fa), "-quiet"]
 HYPHY_DIR = pathlib.Path(
     os.environ.get("HYPHY_DATA_DIR", str(BENCH_DIR / "external_data" / "hyphy_data"))
 )
@@ -312,7 +328,9 @@ def eval_tool_on_cohort(
 
     if tool in ("squint_codon_fa", "squint_dna_fa", "squint_fa"):
         out_fa = work_dir / f"{dataset}.{tool}.fa"
-        res = run_timed_cmd([SQUINT, str(in_squint), "-o", str(out_fa), "--mode", mode])
+        res = run_timed_cmd(
+            [SQUINT, str(in_squint), "-o", str(out_fa), "--mode", mode, "-T", str(BENCH_THREADS)]
+        )
         row["status"] = res["status"]
         row["elapsed_s"] = res["elapsed_s"]
         row["peak_rss_mib"] = res["peak_rss_mib"]
@@ -325,7 +343,7 @@ def eval_tool_on_cohort(
         sc = score_alignment(orig_seqs, ref_info, comps, fs_by_seq if mode == "codon" else None)
         row["components_K"] = k_comps
         row["frameshifts"] = fs_cnt
-        row["Pair_Prec"] = round(sc["Pair_Prec"], 4)
+        row["Pair_Prec"] = round(sc["Pair_Prec"], 4) if sc["Pair_Prec"] is not None else None
         row["Pair_Recall_Q"] = round(sc["Pair_Recall_Q"], 4)
         row["Pair_F1"] = round(sc["Pair_F1"], 4)
         row["Exact_Col_TC"] = round(sc["Exact_Col_TC"], 4)
@@ -333,7 +351,9 @@ def eval_tool_on_cohort(
 
     if tool in ("squint_codon_hdb", "squint_hdb"):
         out_hdb = work_dir / f"{dataset}.{tool}.hdb"
-        res = run_timed_cmd([SQUINT, str(in_squint), "-o", str(out_hdb), "--mode", mode])
+        res = run_timed_cmd(
+            [SQUINT, str(in_squint), "-o", str(out_hdb), "--mode", mode, "-T", str(BENCH_THREADS)]
+        )
         row["status"] = res["status"]
         row["elapsed_s"] = res["elapsed_s"]
         row["peak_rss_mib"] = res["peak_rss_mib"]
@@ -353,7 +373,7 @@ def eval_tool_on_cohort(
         sc = score_alignment(orig_seqs, ref_info, comps, fs_by_seq if mode == "codon" else None)
         row["components_K"] = k_comps
         row["frameshifts"] = fs_cnt
-        row["Pair_Prec"] = round(sc["Pair_Prec"], 4)
+        row["Pair_Prec"] = round(sc["Pair_Prec"], 4) if sc["Pair_Prec"] is not None else None
         row["Pair_Recall_Q"] = round(sc["Pair_Recall_Q"], 4)
         row["Pair_F1"] = round(sc["Pair_F1"], 4)
         row["Exact_Col_TC"] = round(sc["Exact_Col_TC"], 4)
@@ -362,7 +382,7 @@ def eval_tool_on_cohort(
     out_aliased = work_dir / f"{dataset}.{tool}.aliased.fa"
     if tool == "mafft_auto":
         res = run_timed_cmd(
-            [MAFFT, "--auto", "--thread", "-1", "--quiet", str(in_aliased)],
+            [MAFFT, "--auto", "--thread", str(BENCH_THREADS), "--quiet", str(in_aliased)],
             stdout_path=out_aliased,
         )
     elif tool == "mafft_linsi":
@@ -373,16 +393,14 @@ def eval_tool_on_cohort(
                 "--maxiterate",
                 "1000",
                 "--thread",
-                "-1",
+                str(BENCH_THREADS),
                 "--quiet",
                 str(in_aliased),
             ],
             stdout_path=out_aliased,
         )
     elif tool == "muscle":
-        res = run_timed_cmd(
-            [MUSCLE, "-in", str(in_aliased), "-out", str(out_aliased), "-quiet"]
-        )
+        res = run_timed_cmd(_muscle_cmd(in_aliased, out_aliased))
     elif tool == "clustalo":
         res = run_timed_cmd(
             [
@@ -391,7 +409,7 @@ def eval_tool_on_cohort(
                 str(in_aliased),
                 "-o",
                 str(out_aliased),
-                "--threads=1",
+                f"--threads={BENCH_THREADS}",
                 "--force",
             ]
         )
@@ -407,10 +425,10 @@ def eval_tool_on_cohort(
     row["output_kib"] = round(out_aliased.stat().st_size / 1024.0, 2)
     aln = restore_aliased_fasta(out_aliased, alias_to_orig)
     sc = score_alignment(orig_seqs, ref_info, [aln], None)
-    row["Pair_Prec"] = round(sc["Pair_Prec"], 4)
-    row["Pair_Recall_Q"] = round(sc["Pair_Recall_Q"], 4)
-    row["Pair_F1"] = round(sc["Pair_F1"], 4)
-    row["Exact_Col_TC"] = round(sc["Exact_Col_TC"], 4)
+    row["Pair_Prec"] = round(sc["Pair_Prec"], 4) if sc["Pair_Prec"] is not None else None
+    row["Pair_Recall_Q"] = round(sc["Pair_Recall_Q"], 4) if sc["Pair_Recall_Q"] is not None else None
+    row["Pair_F1"] = round(sc["Pair_F1"], 4) if sc["Pair_F1"] is not None else None
+    row["Exact_Col_TC"] = round(sc["Exact_Col_TC"], 4) if sc["Exact_Col_TC"] is not None else None
     return row
 
 
@@ -521,13 +539,14 @@ def build_plot(rows: list[dict[str, Any]], plot_path: pathlib.Path) -> None:
         "muscle": "#D55E00",
         "clustalo": "#CC79A7",
     }
+    muscle_lbl = "MUSCLE v5" if _MUSCLE_IS_V5 else "MUSCLE v3.8"
     labels = {
         "squint_fa": "SQUINT (.fa)",
         "squint_hdb": "SQUINT (.hdb)",
         "mafft_auto": "MAFFT --auto",
         "mafft_linsi": "MAFFT L-INS-i",
-        "muscle": "MUSCLE v3.8",
-        "clustalo": "ClustalO (1T)",
+        "muscle": muscle_lbl,
+        "clustalo": f"ClustalO ({BENCH_THREADS}T)",
     }
     markers = {
         "squint_fa": "o",

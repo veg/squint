@@ -16,6 +16,7 @@ Figure 5 (main.tex \label{fig:psi}) — High-Density Editorial Synthesis:
 """
 from __future__ import annotations
 
+import os
 import json
 import shutil
 from pathlib import Path
@@ -70,11 +71,11 @@ TERRA_BG  = "#F9EEEC"
 PLUM      = "#6C5B7B"
 PLUM_BG   = "#F3EFF6"
 
-ROOT     = Path("/Users/sergei/Projects/alignments")
+ROOT     = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 PSI_DIR  = ROOT / "benchmarks/horizon_experiments/exp3_nonpositional_psi/results"
 TET_DIR  = ROOT / "benchmarks/horizon_experiments/mammal_tetrapod_atlas/results"
 OUT_DIR  = ROOT / "paper/figures"
-ART_DIR  = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ART_DIR  = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 
 def panel_title(fig, x_fig: float, y_fig: float, letter: str, title: str):
@@ -426,7 +427,9 @@ def main():
     out_png = OUT_DIR / "fig5_tetrapod_selection.png"
     fig.savefig(out_pdf, bbox_inches="tight", dpi=300)
     fig.savefig(out_png, bbox_inches="tight", dpi=260)
-    shutil.copy2(out_png, ART_DIR / "exp3_nonpositional_psi_tufte.png")
+    if ART_DIR is not None:
+        ART_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out_png, ART_DIR / "exp3_nonpositional_psi_tufte.png")
     plt.close(fig)
     print("Wrote:", out_pdf, out_png)
 

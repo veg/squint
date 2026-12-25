@@ -59,6 +59,22 @@ SQUINT = os.environ.get("SQUINT_BIN", str(ROOT_DIR / "target" / "release" / "squ
 MAFFT = shutil.which("mafft") or os.environ.get("MAFFT_BIN", "mafft")
 MUSCLE = shutil.which("muscle") or os.environ.get("MUSCLE_BIN", "muscle")
 CLUSTALO = shutil.which("clustalo") or os.environ.get("CLUSTALO_BIN", "clustalo")
+BENCH_THREADS = max(1, int(os.environ.get("SQUINT_BENCH_THREADS", str(os.cpu_count() or 4))))
+_MUSCLE_IS_V5: bool | None = None
+
+
+def _muscle_cmd(in_fa: pathlib.Path, out_fa: pathlib.Path) -> list[str]:
+    global _MUSCLE_IS_V5
+    if _MUSCLE_IS_V5 is None:
+        try:
+            ver = subprocess.run([MUSCLE, "-version"], capture_output=True, text=True)
+            txt = (ver.stdout + ver.stderr).lower()
+            _MUSCLE_IS_V5 = ("muscle 5" in txt) or ("muscle v5" in txt)
+        except OSError:
+            _MUSCLE_IS_V5 = False
+    if _MUSCLE_IS_V5:
+        return [MUSCLE, "-align", str(in_fa), "-output", str(out_fa), "-threads", str(BENCH_THREADS)]
+    return [MUSCLE, "-in", str(in_fa), "-out", str(out_fa), "-quiet"]
 
 HIV_DIR = pathlib.Path(
     os.environ.get("HIV_DATA_DIR", str(BENCH_DIR / "external_data" / "hiv_data"))
@@ -478,10 +494,10 @@ def score_c1a(comps: list[dict[str, str]], ds: dict[str, Any]) -> dict[str, Any]
     n_pairs_tax = len(orig_seqs) * (len(orig_seqs) - 1) // 2
 
     return {
-        "Core_Pair_Prec": round(sc_core["Pair_Prec"], 4),
-        "Core_Pair_Recall_Q": round(sc_core["Pair_Recall_Q"], 4),
-        "Core_Pair_F1": round(sc_core["Pair_F1"], 4),
-        "Core_Exact_Col_TC": round(sc_core["Exact_Col_TC"], 4),
+        "Core_Pair_Prec": round(sc_core["Pair_Prec"], 4) if sc_core["Pair_Prec"] is not None else None,
+        "Core_Pair_Recall_Q": round(sc_core["Pair_Recall_Q"], 4) if sc_core["Pair_Recall_Q"] is not None else None,
+        "Core_Pair_F1": round(sc_core["Pair_F1"], 4) if sc_core["Pair_F1"] is not None else None,
+        "Core_Exact_Col_TC": round(sc_core["Exact_Col_TC"], 4) if sc_core["Exact_Col_TC"] is not None else None,
         "Core_Phase_Conc": round(phase_match / phase_total, 4) if phase_total > 0 else None,
         "LTR_Cross_Err": round(ltr5_false_pairs / ltr5_aligned_pairs, 4) if ltr5_aligned_pairs > 0 else 0.0,
         "HyperVar_V1V2_V4_PairsPerPair": round(hyper_pairs / max(1, n_pairs_tax * mean_h), 4),
@@ -653,11 +669,12 @@ def score_c1b(comps: list[dict[str, str]], ds: dict[str, Any]) -> dict[str, Any]
 
     vpx_aligned_to_c1: set[tuple[str, int]] = set()
     vpu_aligned_to_c2: set[tuple[str, int]] = set()
+    pol_eligible = {s for s in orig_seqs if ds["pol_len"].get(s, 0) >= 1500}
     cross_pol_max_pairs = sum(
         min(ds["pol_len"][s1], ds["pol_len"][s2])
         for s1 in clade1
         for s2 in clade2
-        if ds["pol_len"][s1] >= 1500 and ds["pol_len"][s2] >= 1500
+        if s1 in pol_eligible and s2 in pol_eligible
     )
 
     for comp in comps:
@@ -693,6 +710,8 @@ def score_c1b(comps: list[dict[str, str]], ds: dict[str, Any]) -> dict[str, Any]
                     c1_ph = [0, 0, 0]
                     c2_ph = [0, 0, 0]
                     for sid, _, _, phd in pres:
+                        if sid not in pol_eligible:
+                            continue
                         ph = phd.get("pol")
                         if ph is not None:
                             if sid in clade1:
@@ -726,7 +745,7 @@ def score_c1b(comps: list[dict[str, str]], ds: dict[str, Any]) -> dict[str, Any]
                             vpu_aligned_to_c2.add((sa, pa))
                         elif fsb == frozenset({"vpu"}):
                             vpu_aligned_to_c2.add((sb, pb))
-                        if "pol" in fsa and "pol" in fsb:
+                        if "pol" in fsa and "pol" in fsb and sa in pol_eligible and sb in pol_eligible:
                             cross_pol_pairs += 1
                             if pha.get("pol") is not None and pha.get("pol") == phb.get("pol"):
                                 cross_pol_phase_ok += 1
@@ -1203,7 +1222,20 @@ def run_all_tools_on_dataset(
         if tool == "squint_fa":
             out_fa = WORK_DIR / f"{name}.squint.fa"
             out_json = WORK_DIR / f"{name}.ledger.json"
-            res = run_timed_cmd([SQUINT, str(in_squint), "-o", str(out_fa), "-j", str(out_json), "--mode", ds["mode"]])
+            res = run_timed_cmd(
+                [
+                    SQUINT,
+                    str(in_squint),
+                    "-o",
+                    str(out_fa),
+                    "-j",
+                    str(out_json),
+                    "--mode",
+                    ds["mode"],
+                    "-T",
+                    str(BENCH_THREADS),
+                ]
+            )
             row["status"] = res["status"]
             row["elapsed_s"] = res["elapsed_s"]
             row["peak_rss_mib"] = res["peak_rss_mib"]
@@ -1218,7 +1250,9 @@ def run_all_tools_on_dataset(
         elif tool == "squint_hdb":
             out_hdb = WORK_DIR / f"{name}.squint.hdb"
             rt_fa = WORK_DIR / f"{name}.squint_hdb.rt.fa"
-            res = run_timed_cmd([SQUINT, str(in_squint), "-o", str(out_hdb), "--mode", ds["mode"]])
+            res = run_timed_cmd(
+                [SQUINT, str(in_squint), "-o", str(out_hdb), "--mode", ds["mode"], "-T", str(BENCH_THREADS)]
+            )
             row["status"] = res["status"]
             row["elapsed_s"] = res["elapsed_s"]
             row["peak_rss_mib"] = res["peak_rss_mib"]
@@ -1234,16 +1268,21 @@ def run_all_tools_on_dataset(
         else:
             out_aliased = WORK_DIR / f"{name}.{tool}.aliased.fa"
             if tool == "mafft_auto":
-                res = run_timed_cmd([MAFFT, "--auto", "--thread", "-1", "--quiet", str(in_aliased)], stdout_path=out_aliased)
+                res = run_timed_cmd(
+                    [MAFFT, "--auto", "--thread", str(BENCH_THREADS), "--quiet", str(in_aliased)],
+                    stdout_path=out_aliased,
+                )
             elif tool == "mafft_linsi":
                 res = run_timed_cmd(
-                    [MAFFT, "--localpair", "--maxiterate", "1000", "--thread", "-1", "--quiet", str(in_aliased)],
+                    [MAFFT, "--localpair", "--maxiterate", "1000", "--thread", str(BENCH_THREADS), "--quiet", str(in_aliased)],
                     stdout_path=out_aliased,
                 )
             elif tool == "muscle":
-                res = run_timed_cmd([MUSCLE, "-in", str(in_aliased), "-out", str(out_aliased), "-quiet"])
+                res = run_timed_cmd(_muscle_cmd(in_aliased, out_aliased))
             elif tool == "clustalo":
-                res = run_timed_cmd([CLUSTALO, "-i", str(in_aliased), "-o", str(out_aliased), "--threads=1", "--force"])
+                res = run_timed_cmd(
+                    [CLUSTALO, "-i", str(in_aliased), "-o", str(out_aliased), f"--threads={BENCH_THREADS}", "--force"]
+                )
             else:
                 raise ValueError(tool)
 
@@ -1322,12 +1361,13 @@ def build_figure(
     )
 
     tools_order = ["squint_fa", "mafft_auto", "mafft_linsi", "muscle", "clustalo"]
+    muscle_lbl = "MUSCLE v5" if _MUSCLE_IS_V5 else "MUSCLE 3.8"
     tool_labels = {
         "squint_fa": "SQUINT",
         "mafft_auto": "MAFFT --auto",
         "mafft_linsi": "MAFFT L-INS-i",
-        "muscle": "MUSCLE 3.8",
-        "clustalo": "ClustalO",
+        "muscle": muscle_lbl,
+        "clustalo": f"ClustalO ({BENCH_THREADS}T)",
     }
     tool_colors = {
         "squint_fa": "#1b6ca8",

@@ -3,12 +3,13 @@
 Figure 2 — Phylogenetic Stratigraphy & Concrete HTR4 Outgroup-Contamination Locus
 & Supplementary Fig. S5 — Filter Ladder & Global-MSA Double Bind (2 Panels)
 -----------------------------------------------------------------------------------
-Styled strictly to ~/Dropbox/PROMPTS/nature_figure_aesthetic_prompt.md.
+Styled strictly to Nature figure editorial style guide.
 100% authentic values loaded programmatically from audited JSONs & HDB on disk.
 """
 
 from __future__ import annotations
 
+import os
 import json
 import math
 import shutil
@@ -71,10 +72,10 @@ PLUM_LT    = "#C8BCD4"
 CRIMSON    = "#9E2A2B"   # trimAl clipping / global-MSA artifact
 CRIMSON_BG = "#F8E7E7"
 
-ROOT = Path("/Users/sergei/Projects/alignments")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 RES_DIR = ROOT / "benchmarks/horizon_experiments/exp2_selection_stratigraphy/results"
 OUT_DIR = ROOT / "paper/figures"
-ARTIFACT_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ARTIFACT_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 
 def fmt_sci_p(p: float) -> str:
@@ -511,9 +512,11 @@ def make_main_fig2(full, pd_json, md_json, audit, seq_rows):
     png_out = OUT_DIR / "fig3_selection_stratigraphy.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ARTIFACT_DIR / "exp2_selection_stratigraphy_tufte.png")
+    if ARTIFACT_DIR is not None:
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ARTIFACT_DIR / "exp2_selection_stratigraphy_tufte.png")
     plt.close(fig)
-    print(f"Wrote {pdf_out} and {ARTIFACT_DIR / 'exp2_selection_stratigraphy_tufte.png'}")
+    print(f"Wrote {pdf_out} and {(ARTIFACT_DIR / 'exp2_selection_stratigraphy_tufte.png') if ARTIFACT_DIR is not None else png_out}")
 
 
 def make_supp_fig_s5(full, comp, mvar, mafft):
@@ -682,9 +685,11 @@ def make_supp_fig_s5(full, comp, mvar, mafft):
     png_out = OUT_DIR / "figS5_mafft_double_bind.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ARTIFACT_DIR / "figS5_mafft_double_bind.png")
+    if ARTIFACT_DIR is not None:
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ARTIFACT_DIR / "figS5_mafft_double_bind.png")
     plt.close(fig)
-    print(f"Wrote {pdf_out} and {ARTIFACT_DIR / 'figS5_mafft_double_bind.png'}")
+    print(f"Wrote {pdf_out} and {(ARTIFACT_DIR / 'figS5_mafft_double_bind.png') if ARTIFACT_DIR is not None else png_out}")
 
 
 def main():

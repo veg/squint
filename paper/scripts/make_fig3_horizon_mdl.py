@@ -2,7 +2,7 @@
 """
 Figure 3 — Non-positional Homology Across the Alignment Horizon (Vertebrates)
 ------------------------------------------------------------------------------
-Strictly styled to ~/Dropbox/PROMPTS/nature_figure_aesthetic_prompt.md.
+Strictly styled to Nature figure editorial style guide.
 100% authentic data loaded programmatically from:
   - benchmarks/horizon_experiments/exp1_across_horizon/results/exp1_summary.json
   - benchmarks/horizon_experiments/exp1_across_horizon/results/exp1_track1a_loci.json
@@ -11,6 +11,7 @@ Strictly styled to ~/Dropbox/PROMPTS/nature_figure_aesthetic_prompt.md.
 
 from __future__ import annotations
 
+import os
 import json
 import re
 import shutil
@@ -42,7 +43,7 @@ mpl.rcParams.update({
     "ytick.color": "#334155",
 })
 
-# Locked Nature editorial palette (~/Dropbox/PROMPTS/nature_figure_aesthetic_prompt.md)
+# Locked Nature editorial palette (Nature figure editorial style guide)
 INK        = "#1E293B"
 SUBINK     = "#475569"
 MUTED      = "#94A3B8"
@@ -70,11 +71,11 @@ PLUM       = "#6C5B7B"
 PLUM_BG    = "#F3EFF6"
 PLUM_LT    = "#C8BCD4"
 
-ROOT = Path("/Users/sergei/Projects/alignments")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 RES_DIR = ROOT / "benchmarks/horizon_experiments/exp1_across_horizon/results"
 HDB_DIR = ROOT / "benchmarks/horizon_experiments/exp1_across_horizon/hdb_partC"
 OUT_DIR = ROOT / "paper/figures"
-ART_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ART_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 
 def parse_intervals(iv_str: str):
@@ -585,9 +586,11 @@ def main():
     png_out = OUT_DIR / "fig2_horizon_mdl.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ART_DIR / "exp1_across_horizon_tufte.png")
+    if ART_DIR is not None:
+        ART_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ART_DIR / "exp1_across_horizon_tufte.png")
     plt.close(fig)
-    print(f"Wrote {pdf_out} and {ART_DIR / 'exp1_across_horizon_tufte.png'}")
+    print(f"Wrote {pdf_out} and {(ART_DIR / 'exp1_across_horizon_tufte.png') if ART_DIR is not None else png_out}")
 
 
 if __name__ == "__main__":

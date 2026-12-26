@@ -12,6 +12,7 @@ Supplementary Figure S2 — Known-Truth Simulation Phase Transition Across Satur
 
 from __future__ import annotations
 
+import os
 import json
 import shutil
 from pathlib import Path
@@ -36,10 +37,10 @@ mpl.rcParams.update({
     "axes.linewidth": 0.68,
 })
 
-ROOT = Path("/Users/sergei/Projects/alignments")
+ROOT = Path(os.environ.get("SQUINT_ROOT", str(Path(__file__).resolve().parents[2])))
 JSON_PATH = ROOT / "benchmarks/tau_phase_transition_summary.json"
 OUT_DIR = ROOT / "paper/figures"
-ARTIFACT_DIR = Path("/Users/sergei/.gemini/antigravity-cli/brain/bda14baf-0f2c-462f-b01c-38235b2985fc")
+ARTIFACT_DIR = Path(os.environ["SQUINT_ARTIFACT_DIR"]) if os.environ.get("SQUINT_ARTIFACT_DIR") else None
 
 # Unified muted Nature editorial palette (matching Figure 1)
 INK = "#1E293B"
@@ -181,7 +182,9 @@ def main():
     png_out = OUT_DIR / "figS2_tau_phase_transition.png"
     fig.savefig(pdf_out, bbox_inches="tight", dpi=300)
     fig.savefig(png_out, bbox_inches="tight", dpi=260)
-    shutil.copy2(png_out, ARTIFACT_DIR / "figS2_tau_phase_transition.png")
+    if ARTIFACT_DIR is not None:
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(png_out, ARTIFACT_DIR / "figS2_tau_phase_transition.png")
     plt.close(fig)
     print(f"Wrote {pdf_out}")
 

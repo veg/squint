@@ -483,7 +483,7 @@ def score_alignment(
         raise RuntimeError(f"Missing sequences: expected {len(orig_seqs)}, got {len(seen_sids)}")
 
     q_core = tp_core / max(1, n_core_pairs)
-    prec_core = tp_core / max(1, n_test_both_core) if n_test_both_core > 0 else 1.0
+    prec_core = tp_core / n_test_both_core if n_test_both_core > 0 else None
     f1_core = (
         2.0 * tp_core / (n_core_pairs + n_test_both_core)
         if (n_core_pairs + n_test_both_core) > 0
@@ -492,7 +492,7 @@ def score_alignment(
     tc_core = len(matched_core_rc) / max(1, len(core_col_sizes))
 
     q_all = tp_all / max(1, n_all_pairs)
-    prec_all = tp_all / max(1, n_test_all_pairs) if n_test_all_pairs > 0 else 1.0
+    prec_all = tp_all / n_test_all_pairs if n_test_all_pairs > 0 else None
     f1_all = (
         2.0 * tp_all / (n_all_pairs + n_test_all_pairs)
         if (n_all_pairs + n_test_all_pairs) > 0
@@ -814,6 +814,24 @@ def build_cohorts() -> list[dict[str, Any]]:
     return cohorts
 
 
+BENCH_THREADS = max(1, int(os.environ.get("SQUINT_BENCH_THREADS", "4")))
+_MUSCLE_IS_V5: bool | None = None
+
+
+def _muscle_cmd(in_fa: Path, out_fa: Path) -> list[str]:
+    global _MUSCLE_IS_V5
+    if _MUSCLE_IS_V5 is None:
+        try:
+            ver = subprocess.run([MUSCLE_BIN, "-version"], capture_output=True, text=True)
+            txt = (ver.stdout + ver.stderr).lower()
+            _MUSCLE_IS_V5 = ("muscle 5" in txt) or ("muscle v5" in txt)
+        except OSError:
+            _MUSCLE_IS_V5 = False
+    if _MUSCLE_IS_V5:
+        return [MUSCLE_BIN, "-align", str(in_fa), "-output", str(out_fa), "-threads", str(BENCH_THREADS)]
+    return [MUSCLE_BIN, "-in", str(in_fa), "-out", str(out_fa), "-quiet"]
+
+
 def run_tool_on_cohort(
     tool: str,
     cohort: dict[str, Any],
@@ -846,6 +864,8 @@ def run_tool_on_cohort(
                 str(out_js),
                 "--mode",
                 cohort["squint_mode"],
+                "-T",
+                str(BENCH_THREADS),
             ],
             capture_output=True,
             text=True,
@@ -893,7 +913,16 @@ def run_tool_on_cohort(
     t0 = time.perf_counter()
     if tool == "mafft":
         proc = subprocess.run(
-            [MAFFT_BIN, "--localpair", "--maxiterate", "1000", "--quiet", str(ext_inp)],
+            [
+                MAFFT_BIN,
+                "--localpair",
+                "--maxiterate",
+                "1000",
+                "--thread",
+                str(BENCH_THREADS),
+                "--quiet",
+                str(ext_inp),
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -904,7 +933,7 @@ def run_tool_on_cohort(
     if tool == "muscle":
         out_fa = tmp / "mu_out.fa"
         subprocess.run(
-            [MUSCLE_BIN, "-in", str(ext_inp), "-out", str(out_fa), "-quiet"],
+            _muscle_cmd(ext_inp, out_fa),
             capture_output=True,
             text=True,
             check=True,
@@ -915,7 +944,15 @@ def run_tool_on_cohort(
     if tool == "clustalo":
         out_fa = tmp / "cl_out.fa"
         subprocess.run(
-            [CLUSTALO_BIN, "-i", str(ext_inp), "-o", str(out_fa), "--threads=1", "--force"],
+            [
+                CLUSTALO_BIN,
+                "-i",
+                str(ext_inp),
+                "-o",
+                str(out_fa),
+                f"--threads={BENCH_THREADS}",
+                "--force",
+            ],
             capture_output=True,
             text=True,
             check=True,
@@ -924,6 +961,11 @@ def run_tool_on_cohort(
         return [unalias(parse_fasta(out_fa.read_text()))], rt, fs_by_seq, meta
 
     raise ValueError(f"Unknown tool: {tool}")
+
+
+def _mean_defined(vals: list[float | None]) -> float | None:
+    clean = [float(v) for v in vals if v is not None]
+    return statistics.mean(clean) if clean else None
 
 
 def summarize_results(rows: list[dict[str, Any]], kraft_audit: dict[str, float]) -> dict[str, Any]:
@@ -941,11 +983,11 @@ def summarize_results(rows: list[dict[str, Any]], kraft_audit: dict[str, float])
             tr = by_tool[tool]
             t_sum[tool] = {
                 "n_cohorts": len(tr),
-                "mean_Pair_Prec": statistics.mean(x["Pair_Prec"] for x in tr),
+                "mean_Pair_Prec": _mean_defined([x["Pair_Prec"] for x in tr]),
                 "mean_Pair_Recall_Q": statistics.mean(x["Pair_Recall_Q"] for x in tr),
                 "mean_Pair_F1": statistics.mean(x["Pair_F1"] for x in tr),
                 "mean_Exact_Col_TC": statistics.mean(x["Exact_Col_TC"] for x in tr),
-                "mean_All_Pair_Prec": statistics.mean(x["All_Pair_Prec"] for x in tr),
+                "mean_All_Pair_Prec": _mean_defined([x["All_Pair_Prec"] for x in tr]),
                 "mean_All_Pair_Q": statistics.mean(x["All_Pair_Q"] for x in tr),
                 "all_single_component": all(x["num_components"] == 1 for x in tr),
                 "max_components": max(x["num_components"] for x in tr),
@@ -962,7 +1004,7 @@ def summarize_results(rows: list[dict[str, Any]], kraft_audit: dict[str, float])
         tr = [r for r in rows if r["tool"] == tool]
         overall[tool] = {
             "n_cohorts": len(tr),
-            "mean_Pair_Prec": statistics.mean(x["Pair_Prec"] for x in tr),
+            "mean_Pair_Prec": _mean_defined([x["Pair_Prec"] for x in tr]),
             "mean_Pair_Recall_Q": statistics.mean(x["Pair_Recall_Q"] for x in tr),
             "mean_Pair_F1": statistics.mean(x["Pair_F1"] for x in tr),
             "mean_Exact_Col_TC": statistics.mean(x["Exact_Col_TC"] for x in tr),
@@ -1014,11 +1056,13 @@ def main() -> int:
                     "runtime_s": round(rt, 4),
                     "num_components": len(comps),
                     "total_cols": mdl["total_cols"],
-                    "Pair_Prec": round(ev["Pair_Prec"], 6),
+                    "Pair_Prec": round(ev["Pair_Prec"], 6) if ev["Pair_Prec"] is not None else None,
                     "Pair_Recall_Q": round(ev["Pair_Recall_Q"], 6),
                     "Pair_F1": round(ev["Pair_F1"], 6),
                     "Exact_Col_TC": round(ev["Exact_Col_TC"], 6),
-                    "All_Pair_Prec": round(ev["All_Pair_Prec"], 6),
+                    "All_Pair_Prec": (
+                        round(ev["All_Pair_Prec"], 6) if ev["All_Pair_Prec"] is not None else None
+                    ),
                     "All_Pair_Q": round(ev["All_Pair_Q"], 6),
                     "All_Pair_F1": round(ev["All_Pair_F1"], 6),
                     "All_Exact_Col_TC": round(ev["All_Exact_Col_TC"], 6),
@@ -1035,9 +1079,10 @@ def main() -> int:
                     "num_horizon_bubbles": meta["num_horizon_bubbles"],
                 }
                 rows.append(row)
+                prec_s = f"{ev['Pair_Prec']:.4f}" if ev["Pair_Prec"] is not None else "   n/a"
                 print(
                     f"    {tool:8s}: K={len(comps)} cols={mdl['total_cols']:4d} | "
-                    f"Prec={ev['Pair_Prec']:.4f} Q={ev['Pair_Recall_Q']:.4f} "
+                    f"Prec={prec_s} Q={ev['Pair_Recall_Q']:.4f} "
                     f"F1={ev['Pair_F1']:.4f} TC={ev['Exact_Col_TC']:.4f} | "
                     f"dL={mdl['delta_L_KT_nats']:9.1f} | gaps={mdl['gap_opens']:4d} | {rt:5.2f}s",
                     flush=True,
@@ -1057,8 +1102,9 @@ def main() -> int:
         print(f"\n[{reg_name}]")
         for tool in TOOLS:
             d = t_sum[tool]
+            p_s = f"{d['mean_Pair_Prec']:.4f}" if d["mean_Pair_Prec"] is not None else "   n/a"
             print(
-                f"  {tool:8s}: Prec={d['mean_Pair_Prec']:.4f} | Q={d['mean_Pair_Recall_Q']:.4f} | "
+                f"  {tool:8s}: Prec={p_s} | Q={d['mean_Pair_Recall_Q']:.4f} | "
                 f"F1={d['mean_Pair_F1']:.4f} | TC={d['mean_Exact_Col_TC']:.4f} | "
                 f"single_K={d['all_single_component']} | dL_KT={d['pooled_delta_L_KT_nats']:10.1f} | "
                 f"gaps={d['total_gap_opens']:5d} | rt={d['total_runtime_s']:6.2f}s"
@@ -1067,8 +1113,9 @@ def main() -> int:
     print("\n=== OVERALL 29 EASY COHORTS ===")
     for tool in TOOLS:
         d = summary["overall_29_cohorts"][tool]
+        p_s = f"{d['mean_Pair_Prec']:.4f}" if d["mean_Pair_Prec"] is not None else "   n/a"
         print(
-            f"  {tool:8s}: Prec={d['mean_Pair_Prec']:.4f} | Q={d['mean_Pair_Recall_Q']:.4f} | "
+            f"  {tool:8s}: Prec={p_s} | Q={d['mean_Pair_Recall_Q']:.4f} | "
             f"F1={d['mean_Pair_F1']:.4f} | TC={d['mean_Exact_Col_TC']:.4f} | "
             f"single_K={d['all_single_component']} | dL_KT={d['pooled_delta_L_KT_nats']:10.1f} | "
             f"gaps={d['total_gap_opens']:5d} | rt={d['total_runtime_s']:6.2f}s"

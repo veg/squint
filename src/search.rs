@@ -4710,35 +4710,48 @@ fn select_nrun_anchor_pair(
     }
 }
 
-/// Project immutable native host positions from `orig` onto a full-ORF replacement `patched_orf`,
-/// restoring native bases (`orig_is_native[x]`) wherever alignments establish 1-to-1 coordinates so
-/// full-length transcripts never overwrite host genomic DNA and originally-'N' gaps stay eligible for polishing.
+/// Project immutable native host positions from `native_ref` onto `patched_orf` using strictly
+/// colinear, codon-phase-preserving, 1-to-1 atomic blocks (`>= 96%` gapless `{A,C,G,T}` identity).
+///
+/// - When `restore_bases == true` (`ReplacedFullOrf`), copies verified native host blocks back onto
+///   `patched_orf` atomically with internal-stop rollback so host genomic DNA is never overwritten
+///   and non-host/gap coordinates stay unlocked.
+/// - When `restore_bases == false` (wave-entry mask initialization on a cumulative target), locks
+///   only exact-match verified colinear native blocks without mutating `patched_orf`.
 fn project_native_mask_to_full_orf(
-    orig: &[u8],
-    orig_is_native: &[bool],
+    native_ref: &[u8],
     patched_orf: &mut [u8],
     anchors_nt: &[(usize, usize)],
+    use_codon: bool,
     gc: &GeneticCode,
     orig_stops: usize,
+    restore_bases: bool,
 ) -> Vec<bool> {
     let mut new_native = vec![false; patched_orf.len()];
-    if anchors_nt.is_empty() || orig.is_empty() || orig_is_native.len() != orig.len() {
+    if anchors_nt.is_empty() || native_ref.is_empty() || patched_orf.is_empty() {
         return new_native;
     }
 
+    let step = if use_codon { 3 } else { 1 };
+    let orf_mod3 = patched_orf.len().is_multiple_of(3);
+    let is_acgt = |b: u8| matches!(b, b'A' | b'C' | b'G' | b'T');
+
+    // `(x0, x1, y0, y1, len, matches, abs_d)`
+    let mut candidates: Vec<(usize, usize, usize, usize, usize, usize, usize)> = Vec::new();
+
     let mut x = 0usize;
-    while x < orig.len() {
-        if !orig_is_native[x] {
+    while x < native_ref.len() {
+        if !is_acgt(native_ref[x]) {
             x += 1;
             continue;
         }
         let seg_s = x;
-        while x < orig.len() && orig[x] != b'N' {
+        while x < native_ref.len() && is_acgt(native_ref[x]) {
             x += 1;
         }
         let seg_e = x;
 
-        let seg_anchors: Vec<(usize, usize)> = anchors_nt
+        let mut seg_anchors: Vec<(usize, usize)> = anchors_nt
             .iter()
             .copied()
             .filter(|&(ax, _)| ax >= seg_s && ax < seg_e)
@@ -4746,70 +4759,143 @@ fn project_native_mask_to_full_orf(
         if seg_anchors.is_empty() {
             continue;
         }
+        seg_anchors.sort_unstable_by_key(|&(ax, ay)| (ax, ay));
+        seg_anchors.dedup_by_key(|a| a.0);
 
-        let mut a_idx = 0usize;
-        for pos in seg_s..seg_e {
-            if !orig_is_native[pos] {
+        // Partition anchors into maximal contiguous colinear runs (constant `d`, `d % 3 == 0` when
+        // `patched_orf` is codon-framed, consecutive gap `<= 45 nt`). Never extrapolate outside `[x0..x1)`
+        // and never split across `!diag_ok` transitions.
+        let mut run_start = 0usize;
+        while run_start < seg_anchors.len() {
+            let (ax0, ay0) = seg_anchors[run_start];
+            let d = ay0 as isize - ax0 as isize;
+            let mut run_end = run_start + 1;
+            while run_end < seg_anchors.len() {
+                let (ax_prev, _) = seg_anchors[run_end - 1];
+                let (ax_cur, ay_cur) = seg_anchors[run_end];
+                let d_cur = ay_cur as isize - ax_cur as isize;
+                if d_cur == d && ax_cur.saturating_sub(ax_prev) <= 45 {
+                    run_end += 1;
+                } else {
+                    break;
+                }
+            }
+            let run = &seg_anchors[run_start..run_end];
+            run_start = run_end;
+
+            if orf_mod3 && d.rem_euclid(3) != 0 {
                 continue;
             }
-            while a_idx + 1 < seg_anchors.len() && seg_anchors[a_idx + 1].0 <= pos {
-                a_idx += 1;
-            }
-            let (ax, ay) = seg_anchors[a_idx];
-            let diag_ok = if pos < seg_anchors[0].0 {
-                true
-            } else if pos >= seg_anchors.last().unwrap().0 {
-                true
-            } else if a_idx + 1 < seg_anchors.len() {
-                let (ax_n, ay_n) = seg_anchors[a_idx + 1];
-                (ay as isize - ax as isize) == (ay_n as isize - ax_n as isize)
-            } else {
-                true
-            };
-            let y_opt = if diag_ok {
-                let d = ay as isize - ax as isize;
-                let yi = pos as isize + d;
-                if yi >= 0 && (yi as usize) < patched_orf.len() {
-                    Some(yi as usize)
-                } else {
-                    None
-                }
-            } else {
-                let (ax_n, ay_n) = seg_anchors[a_idx + 1];
-                if pos - ax <= ax_n - pos {
-                    let yi = pos as isize + (ay as isize - ax as isize);
-                    if yi >= 0 && (yi as usize) < ay_n {
-                        Some(yi as usize)
-                    } else {
-                        None
-                    }
-                } else {
-                    let yi = pos as isize + (ay_n as isize - ax_n as isize);
-                    if yi >= ay as isize && (yi as usize) < patched_orf.len() {
-                        Some(yi as usize)
-                    } else {
-                        None
-                    }
-                }
-            };
 
-            if let Some(y) = y_opt {
-                if orig[pos] == patched_orf[y] {
-                    new_native[y] = true;
-                } else {
-                    let prev = patched_orf[y];
-                    patched_orf[y] = orig[pos];
-                    if patched_orf.len().is_multiple_of(3)
-                        && count_internal_stops_nt(patched_orf, gc, true).0 > orig_stops
-                    {
-                        patched_orf[y] = prev;
-                    } else {
-                        new_native[y] = true;
+            let mut x0 = run[0].0;
+            let mut x1 = (run.last().unwrap().0 + step).min(seg_e);
+            if x1 <= x0 {
+                continue;
+            }
+            // `EncodedSeq::from_raw(..., SeqMode::Codon)` strips matching terminal stop codons prior to
+            // Forward-Backward anchoring; include an aligned trailing stop codon on the same diagonal `d`.
+            if use_codon && x1 + 3 == seg_e && seg_e == native_ref.len() {
+                let y1_raw = x1 as isize + d;
+                if y1_raw >= 0 && (y1_raw as usize) + 3 == patched_orf.len() {
+                    let yr = y1_raw as usize;
+                    if is_unambiguous_stop_triplet_bytes(
+                        native_ref[x1],
+                        native_ref[x1 + 1],
+                        native_ref[x1 + 2],
+                        gc,
+                    ) && is_unambiguous_stop_triplet_bytes(
+                        patched_orf[yr],
+                        patched_orf[yr + 1],
+                        patched_orf[yr + 2],
+                        gc,
+                    ) {
+                        x1 += 3;
                     }
                 }
+            }
+            let y0_i = x0 as isize + d;
+            let y1_i = x1 as isize + d;
+            if y0_i < 0 || y1_i < 0 || (y1_i as usize) > patched_orf.len() || y0_i >= y1_i {
+                continue;
+            }
+            let mut y0 = y0_i as usize;
+            let mut y1 = y1_i as usize;
+
+            if orf_mod3 {
+                let rem0 = y0 % 3;
+                if rem0 != 0 {
+                    let s = 3 - rem0;
+                    x0 += s;
+                    y0 += s;
+                }
+                let rem1 = y1 % 3;
+                if rem1 != 0 {
+                    x1 = x1.saturating_sub(rem1);
+                    y1 = y1.saturating_sub(rem1);
+                }
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+            }
+
+            let len = x1 - x0;
+            if len < 6 {
+                continue;
+            }
+            if !native_ref[x0..x1].iter().all(|&b| is_acgt(b))
+                || !patched_orf[y0..y1].iter().all(|&b| is_acgt(b))
+            {
+                continue;
+            }
+
+            let mismatches = native_ref[x0..x1]
+                .iter()
+                .zip(&patched_orf[y0..y1])
+                .filter(|(a, b)| a != b)
+                .count();
+            let is_terminal_exact = d == 0
+                && mismatches == 0
+                && ((x0 == 0 && y0 == 0) || (x1 == native_ref.len() && y1 == patched_orf.len()));
+            if len < 18 && !is_terminal_exact {
+                continue;
+            }
+            let max_mm = if len < 18 { 0 } else { (len * 4 + 80) / 100 };
+            if mismatches > max_mm {
+                continue;
+            }
+
+            candidates.push((x0, x1, y0, y1, len, len - mismatches, d.unsigned_abs()));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.4.cmp(&a.4)
+            .then_with(|| b.5.cmp(&a.5))
+            .then_with(|| a.6.cmp(&b.6))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut orig_used = vec![false; native_ref.len()];
+    for (x0, x1, y0, y1, _, _, _) in candidates {
+        if new_native[y0..y1].iter().any(|&u| u) || orig_used[x0..x1].iter().any(|&u| u) {
+            continue;
+        }
+        if patched_orf[y0..y1] == native_ref[x0..x1] {
+            new_native[y0..y1].fill(true);
+            orig_used[x0..x1].fill(true);
+        } else if restore_bases {
+            let prev_block = patched_orf[y0..y1].to_vec();
+            patched_orf[y0..y1].copy_from_slice(&native_ref[x0..x1]);
+            if orf_mod3 && count_internal_stops_nt(patched_orf, gc, true).0 > orig_stops {
+                patched_orf[y0..y1].copy_from_slice(&prev_block);
+            } else {
+                new_native[y0..y1].fill(true);
+                orig_used[x0..x1].fill(true);
             }
         }
     }
+
     new_native
 }
 
@@ -4830,10 +4916,12 @@ fn splice_orf_into_defective_cds_opts(
         allow_one_sided_internal,
         None,
         None,
+        None,
     )
     .0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn splice_orf_into_defective_cds_internal(
     target_id: &str,
     orig_raw: &[u8],
@@ -4843,6 +4931,7 @@ fn splice_orf_into_defective_cds_internal(
     allow_one_sided_internal: bool,
     winning_delta_by_nrun: Option<&HashMap<(usize, usize), isize>>,
     orig_is_native_in: Option<&[bool]>,
+    native_ref_opt: Option<&[u8]>,
 ) -> (PatchedSequenceResult, Vec<bool>) {
     let orig = sanitize_target_bytes(orig_raw, false);
     let orf = sanitize_target_bytes(orf_raw, false);
@@ -4972,14 +5061,34 @@ fn splice_orf_into_defective_cds_internal(
         if covers_5p && covers_3p {
             let mut final_orf = orf.clone();
             let final_native = if orig_is_native_in.is_some() {
-                project_native_mask_to_full_orf(
-                    &orig,
-                    &cur_native_init,
-                    &mut final_orf,
-                    &anchors_nt,
-                    gc,
-                    orig_stops,
-                )
+                let nat_seq: &[u8] = native_ref_opt.unwrap_or(&orig);
+                if !nat_seq.iter().any(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
+                    vec![false; final_orf.len()]
+                } else if nat_seq == orig.as_slice() {
+                    project_native_mask_to_full_orf(
+                        nat_seq,
+                        &mut final_orf,
+                        &anchors_nt,
+                        use_codon,
+                        gc,
+                        orig_stops,
+                        true,
+                    )
+                } else {
+                    let nat_use_codon = nat_seq.len().is_multiple_of(3);
+                    let nat_anchors =
+                        extract_orig_orf_anchors(nat_seq, &orf, gc, nat_use_codon);
+                    let (nat_stops, _) = count_internal_stops_nt(nat_seq, gc, true);
+                    project_native_mask_to_full_orf(
+                        nat_seq,
+                        &mut final_orf,
+                        &nat_anchors,
+                        nat_use_codon,
+                        gc,
+                        nat_stops,
+                        true,
+                    )
+                }
             } else {
                 vec![false; final_orf.len()]
             };
@@ -7738,9 +7847,9 @@ fn polish_and_summarize_patched_target(
             multi_group_covered_nt += non_nat_in_codon;
             'M'
         } else if eff_max_ka >= consensus_opts.min_ka_high_tier {
-            '2'
+            'S'
         } else {
-            '1'
+            'L'
         };
         codes.push(code);
         rescued_ka_sum += eff_max_ka;
@@ -7793,6 +7902,7 @@ pub fn apply_patches_to_targets_full(
 ) -> Vec<PatchedSequenceResult> {
     apply_patches_to_targets_driver(
         defective_targets,
+        None,
         hits,
         min_margin,
         gc,
@@ -7813,8 +7923,32 @@ pub fn apply_patches_to_targets_consensus(
     allow_one_sided_internal: bool,
     consensus_opts: &ConsensusOptions,
 ) -> (Vec<PatchedSequenceResult>, Vec<ConsensusSupportRecord>) {
+    apply_patches_to_targets_consensus_with_native(
+        defective_targets,
+        None,
+        hits,
+        min_margin,
+        gc,
+        merge_all_contigs,
+        allow_one_sided_internal,
+        consensus_opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_patches_to_targets_consensus_with_native(
+    defective_targets: &[RawSeq],
+    native_targets: Option<&[RawSeq]>,
+    hits: &mut [SearchHitRecord],
+    min_margin: f64,
+    gc: &GeneticCode,
+    merge_all_contigs: bool,
+    allow_one_sided_internal: bool,
+    consensus_opts: &ConsensusOptions,
+) -> (Vec<PatchedSequenceResult>, Vec<ConsensusSupportRecord>) {
     apply_patches_to_targets_driver(
         defective_targets,
+        native_targets,
         hits,
         min_margin,
         gc,
@@ -7825,8 +7959,10 @@ pub fn apply_patches_to_targets_consensus(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_patches_to_targets_driver(
     defective_targets: &[RawSeq],
+    native_targets: Option<&[RawSeq]>,
     hits: &mut [SearchHitRecord],
     min_margin: f64,
     gc: &GeneticCode,
@@ -7844,6 +7980,16 @@ fn apply_patches_to_targets_driver(
             }
         }
     }
+
+    let native_by_gid: Option<HashMap<String, Vec<u8>>> = native_targets.map(|nat| {
+        let mut map = HashMap::with_capacity(nat.len());
+        for s in nat {
+            let gid = split_logical_gene_id(&s.id);
+            map.entry(gid)
+                .or_insert_with(|| sanitize_target_bytes(&s.raw_bytes, false));
+        }
+        map
+    });
 
     // Group clean qualifying hits by `target_id`
     let mut best_hits_by_gene: HashMap<String, Vec<usize>> = HashMap::new();
@@ -7913,10 +8059,53 @@ fn apply_patches_to_targets_driver(
                 .filter(|&&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
                 .count();
             let (orig_stops, _) = count_internal_stops_nt(&cur_bytes, gc, true);
-            let mut cur_is_native: Vec<bool> = cur_bytes
-                .iter()
-                .map(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
-                .collect();
+            let track_native = consensus_opts.enabled || emit_support;
+            let native_ref_opt: Option<&[u8]> = native_by_gid
+                .as_ref()
+                .map(|m| m.get(gid.as_str()).map(Vec::as_slice).unwrap_or(&[]));
+            let mut cur_is_native: Vec<bool> = if !track_native {
+                cur_bytes
+                    .iter()
+                    .map(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+                    .collect()
+            } else {
+                match native_ref_opt {
+                    None => cur_bytes
+                        .iter()
+                        .map(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+                        .collect(),
+                    Some(nr)
+                        if nr.is_empty()
+                            || !nr.iter().any(|&b| matches!(b, b'A' | b'C' | b'G' | b'T')) =>
+                    {
+                        vec![false; cur_bytes.len()]
+                    }
+                    Some(nr) if nr == cur_bytes.as_slice() => cur_bytes
+                        .iter()
+                        .map(|&b| matches!(b, b'A' | b'C' | b'G' | b'T'))
+                        .collect(),
+                    Some(nr) => {
+                        if best_hits_by_gene.contains_key(gid.as_str()) {
+                            let use_codon_init =
+                                nr.len().is_multiple_of(3) && cur_bytes.len().is_multiple_of(3);
+                            let init_anchors =
+                                extract_orig_orf_anchors(nr, &cur_bytes, gc, use_codon_init);
+                            let (nat_stops, _) = count_internal_stops_nt(nr, gc, true);
+                            project_native_mask_to_full_orf(
+                                nr,
+                                &mut cur_bytes,
+                                &init_anchors,
+                                use_codon_init,
+                                gc,
+                                nat_stops,
+                                false,
+                            )
+                        } else {
+                            vec![false; cur_bytes.len()]
+                        }
+                    }
+                }
+            };
 
             let mut applied_action = PatchAction::SkippedNoGain;
             let mut winning_qid: Option<String> = None;
@@ -7941,7 +8130,11 @@ fn apply_patches_to_targets_driver(
                     } else {
                         None
                     };
-                    let track_native = consensus_opts.enabled || emit_support;
+                    let splice_native_ref_opt = if track_native {
+                        Some(native_ref_opt.unwrap_or(orig_bytes.as_slice()))
+                    } else {
+                        None
+                    };
 
                     let mut hit_act: Vec<Option<PatchAction>> = vec![None; h_indices.len()];
                     for &allow_one in passes {
@@ -7971,6 +8164,7 @@ fn apply_patches_to_targets_driver(
                                 } else {
                                     None
                                 },
+                                splice_native_ref_opt,
                             );
                             hit_act[pos_i] = Some(patch.action);
                             if matches!(
@@ -8958,6 +9152,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
     let mut expected_species: Option<String> = None;
     let mut taxonomy_path: Option<String> = None;
     let mut splice_targets_path: Option<String> = None;
+    let mut native_targets_path: Option<String> = None;
     let mut out_patched_path: Option<String> = None;
     let mut merge_all_contigs = false;
     let mut allow_one_sided_internal = false;
@@ -8992,7 +9187,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         match flag {
             "-h" | "--help" => {
                 eprintln!(
-                    "Usage: squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|queries.fa.zst|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--aa-alphabet biophys8|murphy10] [--murphy10] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ <N|auto|unlimited>] [--no-max-occ] [--strand both|plus|minus] [--noncoding] [--allow-missing-ka] [--min-ka 0.0] [--min-ka-unanchored 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal] [--polish-consensus] [--consensus-group-by-run|--consensus-per-contig] [--out-support-jsonl support.jsonl]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]"
+                    "Usage: squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|queries.fa.zst|-> [-o hits.tsv] [-j hits.jsonl] [--extract-orf orfs.fa] [--mode auto|codon|protein|dna|hybrid] [--seed-mode auto|nt|aa6|both] [--aa-alphabet biophys8|murphy10] [--murphy10] [--k 15] [--w 10] [--aa-k 10] [--aa-w 5] [--max-occ <N|auto|unlimited>] [--no-max-occ] [--strand both|plus|minus] [--noncoding] [--allow-missing-ka] [--min-ka 0.0] [--min-ka-unanchored 0.0] [--min-len 0] [--relative-ka-frac 0.0] [--min-mdl 10.0] [--min-margin 10.0] [--max-candidates 4] [--top-k 1] [--flank-bp 180] [--self-anchor self.fa] [--contam-db contam.fa] [--allow-contam-species csv] [--clade-presence-tsv tsv] [--clade-presence-min N] [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] [--splice-targets defective.fa --out-patched patched.fa [--native-targets native.fa] [--merge-all-contigs] [--allow-one-sided-internal] [--polish-consensus] [--consensus-group-by-run|--consensus-per-contig] [--out-support-jsonl support.jsonl]] [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] [--mito-tga-trp] [-T threads] [--batch-size 2048]"
                 );
                 return Ok(());
             }
@@ -9130,6 +9325,7 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
                 let _ = next_val(&mut i)?;
             }
             "--splice-targets" => splice_targets_path = Some(next_val(&mut i)?.to_string()),
+            "--native-targets" => native_targets_path = Some(next_val(&mut i)?.to_string()),
             "--out-patched" => out_patched_path = Some(next_val(&mut i)?.to_string()),
             "--merge-all-contigs" => merge_all_contigs = true,
             "--allow-one-sided-internal" => allow_one_sided_internal = true,
@@ -9248,6 +9444,12 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
         parse_sequences_str(&s).0
     } else {
         Vec::new()
+    };
+    let explicit_native_seqs: Option<Vec<RawSeq>> = if let Some(ref np) = native_targets_path {
+        let s = read_fasta_text_auto(Path::new(np))?;
+        Some(parse_sequences_str(&s).0)
+    } else {
+        None
     };
     let self_seqs: Vec<RawSeq> = if let Some(ref sap) = self_anchor_path {
         let s = read_fasta_text_auto(Path::new(sap))?;
@@ -9517,8 +9719,17 @@ pub fn run_cli_search(args: &[String]) -> Result<(), String> {
             let t_patch = std::time::Instant::now();
             let (patched, support_records) =
                 if consensus_opts.enabled || out_support_jsonl_path.is_some() {
-                    apply_patches_to_targets_consensus(
+                    let native_ref_seqs: Option<&[RawSeq]> =
+                        if let Some(ref ns) = explicit_native_seqs {
+                            Some(ns.as_slice())
+                        } else if self_anchor_path.is_some() {
+                            Some(self_seqs.as_slice())
+                        } else {
+                            None
+                        };
+                    apply_patches_to_targets_consensus_with_native(
                         &defective_seqs,
+                        native_ref_seqs,
                         &mut retained_hits,
                         min_margin,
                         &ctx.gc,
@@ -12597,7 +12808,7 @@ mod tests {
         assert_eq!(rec.target_id, "G1");
         assert_eq!(rec.n_corroborating_runs, 3);
         assert_eq!(rec.n_polished_nt, 1);
-        assert_eq!(rec.support_rle, "N30M1515N30");
+        assert_eq!(rec.support_rle, "N30M15L5N30");
 
         let hits_txt = fs::read_to_string(&hits_p).unwrap();
         let un_hit = hits_txt
@@ -12608,5 +12819,382 @@ mod tests {
         assert_eq!(un_hit.tier, RescueTier::LowExpressionRejected);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multiwave_replaced_full_orf_uses_native_targets_not_wave1_paralog() {
+        let gc = GeneticCode::standard();
+        let true_ortho = make_synthetic_cds(42_001, 80, true); // 240 nt
+
+        // Native host genomic DNA has only [0..48) non-N (with 1 distinct synonymous host SNP at [15..18)),
+        // while [48..240) is masked `'N'`.
+        let mut native_ref = vec![b'N'; true_ortho.len()];
+        native_ref[0..48].copy_from_slice(&true_ortho[0..48]);
+        let orig_codon5 = &true_ortho[15..18];
+        // Pick a safe non-stop host codon at [15..18) distinct from `true_ortho`
+        let host_alt: &[u8; 3] = if orig_codon5 != b"GAC" { b"GAC" } else { b"GAT" };
+        native_ref[15..18].copy_from_slice(host_alt);
+
+        // Wave-1 intermediate (`--splice-targets`): [0..48) native + [48..216) filled with ~75%-id paralog,
+        // leaving [216..240) as `'N'` (matching `HLeryPat3 KIF5C` partial Wave-1 fill before Wave-4 full ORF).
+        let mut wave1_patched = native_ref.clone();
+        for k in 16..72 {
+            let p = 3 * k;
+            let mut c = [true_ortho[p], true_ortho[p + 1], true_ortho[p + 2]];
+            c[2] = match c[2] {
+                b'A' => b'G',
+                b'G' => b'C',
+                b'C' => b'T',
+                _ => b'A',
+            };
+            if k % 2 == 0 {
+                c[0] = match c[0] {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                };
+            }
+            if is_unambiguous_stop_triplet_bytes(c[0], c[1], c[2], &gc) {
+                c = *b"GCC";
+            }
+            wave1_patched[p..p + 3].copy_from_slice(&c);
+        }
+
+        let mut wave2_hits = vec![make_consensus_hit(
+            "SRR12060270_2268",
+            "KIF5C",
+            120.0,
+            &true_ortho,
+            RescueTier::RescuedAnchored,
+            600.0,
+        )];
+
+        let (patched, support) = apply_patches_to_targets_consensus_with_native(
+            &[RawSeq {
+                id: "KIF5C".to_string(),
+                raw_bytes: wave1_patched,
+            }],
+            Some(&[RawSeq {
+                id: "KIF5C".to_string(),
+                raw_bytes: native_ref.clone(),
+            }]),
+            &mut wave2_hits,
+            10.0,
+            &gc,
+            true,
+            false,
+            &ConsensusOptions {
+                enabled: true,
+                ..ConsensusOptions::default()
+            },
+        );
+
+        assert_eq!(patched[0].action, PatchAction::ReplacedFullOrf);
+        let pbytes = patched[0].patched_seq.as_bytes();
+        assert_eq!(pbytes.len(), 240);
+        // True native host DNA [0..48) (including host SNP at [15..18)) is preserved verbatim
+        assert_eq!(&pbytes[0..48], &native_ref[0..48]);
+        // Zero Wave-1 paralog bases survive in [48..240) — 100% Wave-2 true ortholog
+        assert_eq!(&pbytes[48..240], &true_ortho[48..240]);
+        assert_eq!(support[0].support_rle, "N16S64");
+    }
+
+    #[test]
+    fn replaced_full_orf_indel_never_tandem_duplicates_or_shifts_poly_repeat() {
+        let gc = GeneticCode::standard();
+        // Construct a 300-nt (100-codon) ORF with exact 5' `ATGGAG`, unique upstream exon,
+        // a 36-bp poly-Ala repeat block in the middle, and unique downstream sequence (`DEAF1` pattern).
+        let mut orf = make_synthetic_cds(42_002, 100, true);
+        orf[0..6].copy_from_slice(b"ATGGAG");
+        let poly_ala = b"GCCGCTGCTGCCGCGGCGGCTGCCGCCGCTGCCGCA"; // 36 nt = 12 codons
+        orf[120..156].copy_from_slice(poly_ala);
+
+        // Build `wave1_isoform` (`defective_targets`) that lacks the 36-bp repeat (`d_1 = 0`, `d_2 = +36`),
+        // and leave the last 24 nt `'N'` so `ReplacedFullOrf` upgrades it to `orf`.
+        let mut wave1_isoform = Vec::with_capacity(264);
+        wave1_isoform.extend_from_slice(&orf[0..120]);
+        wave1_isoform.extend_from_slice(&orf[156..276]);
+        wave1_isoform.extend(std::iter::repeat_n(b'N', 24));
+
+        // Native genomic DNA (`native_ref`) has only 5' `ATGGAG` (6 nt) + `'N'`s (exact `HLequAsi3 DEAF1`),
+        // OR an internal exon flanking the repeat deletion. Test both sub-cases.
+        let mut native_6bp = vec![b'N'; wave1_isoform.len()];
+        native_6bp[0..6].copy_from_slice(b"ATGGAG");
+
+        let mut hits_a = vec![make_consensus_hit(
+            "SRR_DEAF1_1",
+            "DEAF1",
+            40.0,
+            &orf,
+            RescueTier::RescuedAnchored,
+            650.0,
+        )];
+        let (p_a, s_a) = apply_patches_to_targets_consensus_with_native(
+            &[RawSeq {
+                id: "DEAF1".to_string(),
+                raw_bytes: wave1_isoform,
+            }],
+            Some(&[RawSeq {
+                id: "DEAF1".to_string(),
+                raw_bytes: native_6bp,
+            }]),
+            &mut hits_a,
+            10.0,
+            &gc,
+            true,
+            false,
+            &ConsensusOptions {
+                enabled: true,
+                ..ConsensusOptions::default()
+            },
+        );
+        assert_eq!(p_a[0].action, PatchAction::ReplacedFullOrf);
+        assert_eq!(p_a[0].patched_seq.as_bytes(), orf.as_slice());
+        assert_eq!(p_a[0].internal_stops, 0);
+        assert_eq!(s_a[0].support_rle, "N2S98");
+
+        // Sub-case B: single-wave shorter native_ref with an internal 36-bp deletion across two distinct
+        // colinear diagonals (`d_1 = 0` on [0..120), `d_2 = +36` on [120..240) -> [156..276)) + `'N'` tail.
+        let mut native_indel = Vec::with_capacity(264);
+        native_indel.extend_from_slice(&orf[0..120]);
+        native_indel.extend_from_slice(&orf[156..216]);
+        native_indel.extend(std::iter::repeat_n(b'N', 84));
+        // Native SNP on downstream block must project strictly colinearly without duplicating `poly_ala`
+        let mut hits_b = vec![make_consensus_hit(
+            "SRR_DEAF2_1",
+            "DEAF2",
+            40.0,
+            &orf,
+            RescueTier::RescuedAnchored,
+            650.0,
+        )];
+        let (p_b, _s_b) = apply_patches_to_targets_consensus_with_native(
+            &[RawSeq {
+                id: "DEAF2".to_string(),
+                raw_bytes: native_indel.clone(),
+            }],
+            Some(&[RawSeq {
+                id: "DEAF2".to_string(),
+                raw_bytes: native_indel,
+            }]),
+            &mut hits_b,
+            10.0,
+            &gc,
+            true,
+            false,
+            &ConsensusOptions {
+                enabled: true,
+                ..ConsensusOptions::default()
+            },
+        );
+        assert_eq!(p_b[0].action, PatchAction::ReplacedFullOrf);
+        assert_eq!(p_b[0].patched_seq.as_bytes(), orf.as_slice());
+        assert_eq!(p_b[0].internal_stops, 0);
+    }
+
+    #[test]
+    fn replaced_full_orf_frameshift_tail_never_extrapolates_past_last_anchor() {
+        let gc = GeneticCode::standard();
+        let orf = make_synthetic_cds(42_003, 100, true); // 300 nt (`ATG..TAA`)
+
+        // Sub-case A: `native_ref` has `<50%` non-N, length NOT mod 3 (`Dna` anchors), matching [0..72)
+        // with a host SNP at codon 4 `[12..15)`, followed by a `-2 bp` frameshift deletion (`orf[72..74)`
+        // dropped -> out-of-frame `d = +2` host block [74..140)) + `NNNN` scar + trailing `'N'`s.
+        let mut native_fs = orf[0..72].to_vec();
+        let fs_host_snp: &[u8; 3] = if &orf[12..15] != b"GAC" { b"GAC" } else { b"GAT" };
+        native_fs[12..15].copy_from_slice(fs_host_snp);
+        native_fs.extend_from_slice(&orf[74..140]); // 66 nt shifted by +2 (d % 3 != 0)
+        native_fs.extend_from_slice(b"NNNN");
+        native_fs.resize(298, b'N'); // < 50% non-N (138 < 149) and `len % 3 != 0`
+
+        let mut hits_a = vec![make_consensus_hit(
+            "SRR_FS1_1",
+            "NKX6_1",
+            30.0,
+            &orf,
+            RescueTier::RescuedAnchored,
+            620.0,
+        )];
+        let (p_a, s_a) = apply_patches_to_targets_consensus_with_native(
+            &[RawSeq {
+                id: "NKX6_1".to_string(),
+                raw_bytes: native_fs.clone(),
+            }],
+            Some(&[RawSeq {
+                id: "NKX6_1".to_string(),
+                raw_bytes: native_fs,
+            }]),
+            &mut hits_a,
+            10.0,
+            &gc,
+            true,
+            false,
+            &ConsensusOptions {
+                enabled: true,
+                ..ConsensusOptions::default()
+            },
+        );
+        assert_eq!(p_a[0].action, PatchAction::ReplacedFullOrf);
+        let p_a_bytes = p_a[0].patched_seq.as_bytes();
+        // Pre-frameshift host DNA [0..72) including host SNP at [12..15) is preserved cleanly
+        assert_eq!(&p_a_bytes[12..15], fs_host_snp);
+        // Zero extrapolation / zero out-of-frame `d % 3 != 0` projection past codon 24 (`pos 72`)
+        assert_eq!(&p_a_bytes[72..300], &orf[72..300]);
+        assert_eq!(s_a[0].support_rle, "N24S76");
+
+        // Sub-case B: `len % 3 == 0` (`Codon` anchor mode) where a `-2 bp` frameshift + `5 bp NNNNN` scar
+        // sits inside `[0..118)` before an `'N'` gap and a 3' in-frame anchor exon `[264..300)` (`covers_3p`).
+        let mut native_fs_mod3 = orf[0..72].to_vec();
+        native_fs_mod3[12..15].copy_from_slice(fs_host_snp);
+        native_fs_mod3.extend_from_slice(&orf[74..120]); // 46 nt shifted (`d % 3 != 0`)
+        native_fs_mod3[72..75].copy_from_slice(if &orf[72..75] != b"TTT" { b"TTT" } else { b"CCC" });
+        native_fs_mod3.extend_from_slice(b"NNNNN");
+        native_fs_mod3.resize(264, b'N');
+        native_fs_mod3.extend_from_slice(&orf[264..300]); // 3' in-frame exon
+
+        let mut hits_b = vec![make_consensus_hit(
+            "SRR_FS2_1",
+            "KCNQ1",
+            30.0,
+            &orf,
+            RescueTier::RescuedAnchored,
+            620.0,
+        )];
+        let (p_b, s_b) = apply_patches_to_targets_consensus_with_native(
+            &[RawSeq {
+                id: "KCNQ1".to_string(),
+                raw_bytes: native_fs_mod3.clone(),
+            }],
+            Some(&[RawSeq {
+                id: "KCNQ1".to_string(),
+                raw_bytes: native_fs_mod3,
+            }]),
+            &mut hits_b,
+            10.0,
+            &gc,
+            true,
+            false,
+            &ConsensusOptions {
+                enabled: true,
+                ..ConsensusOptions::default()
+            },
+        );
+        assert_eq!(p_b[0].action, PatchAction::ReplacedFullOrf);
+        assert_eq!(&p_b[0].patched_seq.as_bytes()[12..15], fs_host_snp);
+        assert_eq!(&p_b[0].patched_seq.as_bytes()[72..300], &orf[72..300]);
+        assert_eq!(s_b[0].support_rle, "N24S64N12");
+    }
+
+    #[test]
+    fn support_rle_five_letter_nulsm_is_unambiguously_parseable() {
+        let parse_rle = |rle: &str| -> Vec<(char, usize)> {
+            let bytes = rle.as_bytes();
+            let mut idx = 0usize;
+            let mut out = Vec::new();
+            while idx < bytes.len() {
+                let code = bytes[idx] as char;
+                assert!(
+                    matches!(code, 'N' | 'U' | 'L' | 'S' | 'M'),
+                    "Unexpected support_rle state '{code}' in '{rle}'"
+                );
+                idx += 1;
+                let num_s = idx;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                assert!(idx > num_s, "Missing run count after '{code}' in '{rle}'");
+                let count = rle[num_s..idx].parse::<usize>().unwrap();
+                out.push((code, count));
+            }
+            out
+        };
+
+        // Direct lossless RLE check across all 5 states with multi-digit lengths that used to collide with '1'/'2'
+        let raw_codes = [
+            vec!['N'; 30],
+            vec!['M'; 15],
+            vec!['L'; 15],
+            vec!['S'; 12],
+            vec!['U'; 4],
+            vec!['N'; 30],
+        ]
+        .concat();
+        let direct_rle = push_support_rle(&raw_codes);
+        assert_eq!(direct_rle, "N30M15L15S12U4N30");
+        let parsed = parse_rle(&direct_rle);
+        assert_eq!(
+            parsed,
+            vec![('N', 30), ('M', 15), ('L', 15), ('S', 12), ('U', 4), ('N', 30)]
+        );
+        assert_eq!(parsed.iter().map(|&(_, c)| c).sum::<usize>(), raw_codes.len());
+
+        // End-to-end verification exercising all 5 states (`N`, `U`, `L`, `S`, `M`) in one patched target
+        // Layout across 80 codons (240 nt):
+        //   [0..30) native (N10), [30..75) N-gap bridged by ka=6.0 (`L5`) with [45..75) corroborated by ka=25.0 (`M10`),
+        //   [75..105) native (N10), [105..150) N-gap bridged by ka=25.0 (`S15`), [150..180) native (N10),
+        //   [180..210) N-gap with no covering hit (`U10`), [210..240) native (N10).
+        let gc = GeneticCode::standard();
+        let truth = make_synthetic_cds(42_004, 80, true); // 240 nt (80 codons)
+        let mut def3 = truth.clone();
+        def3[30..75].fill(b'N');
+        def3[105..150].fill(b'N');
+        def3[180..210].fill(b'N');
+        let mut hits = vec![
+            make_consensus_hit(
+                "SRR_L_1",
+                "G5",
+                6.0,
+                &truth[0..105],
+                RescueTier::RescuedAnchored,
+                350.0,
+            ),
+            make_consensus_hit(
+                "SRR_M_1",
+                "G5",
+                25.0,
+                &truth[45..105],
+                RescueTier::RescuedAnchored,
+                250.0,
+            ),
+            make_consensus_hit(
+                "SRR_S_1",
+                "G5",
+                25.0,
+                &truth[75..180],
+                RescueTier::RescuedAnchored,
+                350.0,
+            ),
+        ];
+
+        let (_p, s) = apply_patches_to_targets_consensus_with_native(
+            &[RawSeq {
+                id: "G5".to_string(),
+                raw_bytes: def3.clone(),
+            }],
+            Some(&[RawSeq {
+                id: "G5".to_string(),
+                raw_bytes: def3,
+            }]),
+            &mut hits,
+            10.0,
+            &gc,
+            true,
+            false,
+            &ConsensusOptions {
+                enabled: true,
+                ..ConsensusOptions::default()
+            },
+        );
+        let rle = &s[0].support_rle;
+        assert_eq!(rle, "N10L5M10N10S15N10U10N10");
+        let runs = parse_rle(rle);
+        let total_codons: usize = runs.iter().map(|&(_, c)| c).sum();
+        assert_eq!(total_codons, 80);
+        for st in ['N', 'U', 'L', 'S', 'M'] {
+            assert!(runs.iter().any(|&(c, _)| c == st), "Missing '{st}' in '{rle}'");
+        }
+        let reencoded: String = runs.iter().map(|&(c, n)| format!("{c}{n}")).collect();
+        assert_eq!(&reencoded, rle);
     }
 }

@@ -18,11 +18,17 @@ All scoring uses SQUINT's first-principles Markov kernels (`Codon`, `Hybrid`, `P
 4. **Stage 2 Phase B — Sole-Winner Posterior Extraction, Self-Anchor, Splicing & Adjudication:**
    - Computes forward–backward posteriors only for surviving winning hits (`>= min_mdl`), trims flanking UTRs / introns cleanly into in-frame coding ORFs, checks internal stop codons, audits self-anchor agreement (`--self-anchor` or `--splice-targets`) and optional contamination (`--contam-db`), splices rescued sequence into defective N-gap targets (`--out-patched`), and adjudicates frameshift loci (`--adjudicate-frameshifts`) or hypervariable horizon bubbles (`--adjudicate-bubbles`).
 
+## What's New in v0.2.5
+
+- **Immutable multi-wave host separation (`--native-targets <fa>`, `apply_patches_to_targets_consensus_with_native`):** Decouples cumulative RNA-patched intermediates passed to `--splice-targets` (`def_w{k}.fa`) from original host genomic DNA (`--native-targets` -> `--self-anchor` -> `--splice-targets` resolution order), initializing `cur_is_native` via exact colinear block matching and projecting strictly `native_ref` (never prior-wave RNA fills) during `ReplacedFullOrf`. Targets absent from `--native-targets` / `--self-anchor` receive `0` native bases.
+- **Hardened atomic 1-to-1 colinear codon-phase projection (`project_native_mask_to_full_orf`):** Replaces per-base extrapolation and `!diag_ok` midpoint splitting with contiguous constant-diagonal, codon-phase (`d % 3 == 0`), `<= 45 nt`-gap, `>= 96%` identity, 1-to-1 (`orig_used` + `new_native`) blocks snapped to whole codons (`>= 18 nt`, or exact terminal `d == 0` anchors `>= 6 nt`), with atomic stop-codon rollback. Eliminates frameshift-tail extrapolation (`NKX6-1`, `SIRT1`, `KCNQ1`) and repeat-collapse duplications (`DEAF1`, `MAPK8IP1`, `ZNF622`, `PDE3B`).
+- **Lossless 5-letter `support_rle` alphabet (`{N, U, L, S, M}`):** Replaces ambiguous digit codes `'1'`/`'2'` with `'L'` (`eff_max_ka < min_ka_high_tier`) and `'S'` (`eff_max_ka >= min_ka_high_tier`), matching `^([NULSM]\d+)*$` with zero decimal digit collision.
+
 ## What's New in v0.2.4
 
 - **Multi-contig / multi-run `ln(1 + ka)` codon-consensus polishing (`--polish-consensus`, `--consensus-group-by-run`, `--consensus-per-contig`):** Replaces winner-take-all `N`-gap splicing with run-grouped complete-codon `ln(1 + ka)` voting across all qualifying contigs overlapping originally-`'N'` coordinates (including high-depth partial overlaps marked `SKIPPED_NO_GAIN`), while strictly enforcing **Hard Invariant 1** (immutable native host DNA bases never overwritten) and **Hard Invariant 2** (complete 3-nt sense-codon voting prevents synthetic stop creation). Supports intra-run high-`ka` override (`>= 3x`, `>= 25.0`, scaffold `< 15.0`) and variable-length internal `N`-run bridge voting (`SLX1B` `+6 nt` isoform consensus).
 - **Tier-aware unanchored abundance gating (`--min-ka-unanchored <float>`):** Downgrades unanchored `rescued_guide_only` hits below threshold to `low_expression_rejected` while preserving self-anchored (`rescued_anchored`) rescues.
-- **Per-codon support RLE diagnostics (`--out-support-jsonl <path>`):** Emits `ConsensusSupportRecord` JSONL (`n_corroborating_contigs`, `n_corroborating_runs`, `multi_group_covered_nt`, `multi_run_frac`, `n_polished_nt`, `mean_rescued_ka`, `support_rle` using `N/U/1/2/M` codes).
+- **Per-codon support RLE diagnostics (`--out-support-jsonl <path>`):** Emits `ConsensusSupportRecord` JSONL (`n_corroborating_contigs`, `n_corroborating_runs`, `multi_group_covered_nt`, `multi_run_frac`, `n_polished_nt`, `mean_rescued_ka`, `support_rle` using `N/U/L/S/M` codes in `v0.2.5+`, previously `N/U/1/2/M` in `v0.2.4`).
 
 ## What's New in v0.2.3
 
@@ -87,7 +93,7 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|que
   [--contam-db contam.fa] [--allow-contam-species csv] \
   [--clade-presence-tsv tsv] [--clade-presence-min N] \
   [--phylo-place pan.fa --expected-order ORD --taxonomy asm_order.tsv] \
-  [--splice-targets defective.fa --out-patched patched.fa [--merge-all-contigs] [--allow-one-sided-internal] [--polish-consensus] [--consensus-group-by-run|--consensus-per-contig] [--out-support-jsonl support.jsonl]] \
+  [--splice-targets defective.fa --out-patched patched.fa [--native-targets native.fa] [--merge-all-contigs] [--allow-one-sided-internal] [--polish-consensus] [--consensus-group-by-run|--consensus-per-contig] [--out-support-jsonl support.jsonl]] \
   [--adjudicate-bubbles bubbles.jsonl --out-bubbles bub_out.jsonl] \
   [--adjudicate-frameshifts fs.jsonl --out-frameshifts fs_out.jsonl] \
   [--mito-tga-trp] [-T threads] [--batch-size 2048]
@@ -123,13 +129,14 @@ squint search <targets.fa|db.sqi|hdb_manifest.txt> <queries.fa|queries.fa.gz|que
 | `--phylo-place <fa>` | `none` | Pan-species ortholog FASTA for gap-excluded evolutionary placement on surviving `rescued_guide_only` hits (`Gate 4`, requires `--expected-order` and `--taxonomy`). Rejects foreign placement as `phylo_rejected` while preserving ultra-conserved cross-order ties. |
 | `--expected-order <str>` | `none` | Expected taxonomic order for `--phylo-place`. |
 | `--taxonomy <tsv>` | `none` | Two-column `assembly\torder` TSV mapping reference species IDs to taxonomic orders. |
-| `--splice-targets <fa>` | `none` | Defective genomic target CDS FASTA to patch (also automatically seeds `--self-anchor` if `--self-anchor` is not separately provided). |
+| `--splice-targets <fa>` | `none` | Defective genomic target CDS FASTA (or cumulative multi-wave intermediate `def_w{k}.fa`) to patch (also automatically seeds `--self-anchor` if `--self-anchor` is not separately provided). |
+| `--native-targets <fa>` | `none` | Immutable original host genomic CDS FASTA used to initialize `cur_is_native` and project native bases during `ReplacedFullOrf` even when `--splice-targets` contains prior-wave RNA fills (`v0.2.5`). Falls back to `--self-anchor` then `--splice-targets`. |
 | `--out-patched <fa>` | `none` | Write patched FASTA preserving input target order and enforcing `len % 3 == 0`, strict non-`N` gain, and non-increasing internal stops. |
 | `--merge-all-contigs` | `false` | Opt in to tiling multiple non-conflicting contigs across residual `N`-gaps on the same gene instead of single-best non-chimeric patching. |
 | `--allow-one-sided-internal` | `false` | Opt in to hardened Pass-2 one-sided partial internal `N`-gap fills (`>= 36` non-`N` flank bases at `>= 98%` id, no competing diagonal within `+-300 bp`, non-repetitive 6-mer complexity & tandem periodicity checks). Disabled by default (`v0.2.1`) to eliminate tandem-repeat drift. |
 | `--polish-consensus` | `false` | Enable multi-contig/multi-run `ln(1 + ka)` codon-consensus polishing and variable-length span voting during `--splice-targets` patching (`v0.2.4`). |
 | `--consensus-group-by-run` / `--consensus-per-contig` | `group-by-run` | Group consensus votes by run accession prefix (`SRR12345_678 -> SRR12345`, max-`ka` per run per codon) or vote independently per contig (`--consensus-per-contig`). |
-| `--out-support-jsonl <jsonl>` | `none` | Output JSONL of `ConsensusSupportRecord` diagnostics (`n_corroborating_contigs`, `n_corroborating_runs`, `n_polished_nt`, `mean_rescued_ka`, `support_rle`). |
+| `--out-support-jsonl <jsonl>` | `none` | Output JSONL of `ConsensusSupportRecord` diagnostics (`n_corroborating_contigs`, `n_corroborating_runs`, `n_polished_nt`, `mean_rescued_ka`, lossless `{N,U,L,S,M}` `support_rle`). |
 | `--adjudicate-bubbles <jsonl>` | `none` | Input JSONL of `HorizonBubbleSpec` loci to adjudicate against hitting ORFs. |
 | `--out-bubbles <jsonl>` | `none` | Output JSONL of `HorizonBubbleAdjudication` records. |
 | `--adjudicate-frameshifts <jsonl>` | `none` | Input JSONL of `FrameshiftLocusSpec` coordinates to adjudicate against `--self-anchor` and expressed query ORFs. |
